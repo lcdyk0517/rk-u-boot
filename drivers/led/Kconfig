@@ -9,6 +9,14 @@ config LED
 	  can provide access to board-specific LEDs. Use of the device tree
 	  for configuration is encouraged.
 
+config LED_3562
+	bool "LED support for Rockchip RK3562 vendor led-3562 nodes"
+	depends on LED && DM_GPIO
+	help
+	  U-Boot side of the RK3562 handheld "led-3562" LED node. Children are
+	  exposed through the LED uclass with charging labels so U-Boot charge
+	  mode can drive them; the kernel keeps using its own driver.
+
 config LED_BCM6328
 	bool "LED Support for BCM6328"
 	depends on LED && ARCH_BMIPS

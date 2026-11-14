@@ -15,6 +15,7 @@
 #include <crypto.h>
 #include <dm.h>
 #include <fs.h>
+#include <linux/libfdt.h>
 #include <image.h>
 #include <key.h>
 #include <mmc.h>
@@ -452,9 +453,112 @@ static int fdt_check_hash(void *fdt_addr, u32 fdt_size,
 #endif	/* CONFIG_ROCKCHIP_DTB_VERIFY */
 
 #if defined(CONFIG_ROCKCHIP_EARLY_DISTRO_DTB)
+/*
+ * 单 DTB 方案: extlinux 指定的内核 DTB 同时作为 U-Boot 的板级树, 充电相关的
+ * 属性在这里运行时注入, 不再单独维护一份 rk3562-charge.dtb.
+ * 内核不认识这些属性, 不影响 Linux; 充电灯由 led-3562 驱动按 label 暴露
+ * ("red" -> battery_charging, 其它 -> battery_full).
+ */
+static void rk3562_charge_dtb_fixup(void *fdt)
+{
+	int off;
+
+	/*
+	 * fan-vcc 带 regulator-boot-on: U-Boot 的 regulators_enable_boot_on()
+	 * 会把它打开, 关机充电时风扇就转. 去掉该属性; Linux 侧 pwm-fan 通过
+	 * fan-supply 自己 enable, 不受影响.
+	 */
+	for (off = fdt_next_node(fdt, 0, NULL); off >= 0;
+	     off = fdt_next_node(fdt, off, NULL)) {
+		const char *name = fdt_get_name(fdt, off, NULL);
+
+		if (name && strstr(name, "fan") &&
+		    fdt_getprop(fdt, off, "regulator-boot-on", NULL))
+			fdt_delprop(fdt, off, "regulator-boot-on");
+	}
+
+	off = fdt_path_offset(fdt, "/charge-animation");
+	if (off >= 0) {
+		fdt_setprop_u32(fdt, off, "rockchip,uboot-charge-on", 1);
+		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-auto", 0);
+		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-level", 1);
+		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-voltage", 3350);
+		fdt_setprop_u32(fdt, off, "rockchip,charged-led-min-soc", 90);
+		fdt_setprop_u32(fdt, off, "rockchip,auto-wakeup-interval", 5);
+		fdt_setprop_u32(fdt, off, "rockchip,auto-wakeup-screen-invert", 0);
+		fdt_setprop_u32(fdt, off, "rockchip,system-suspend", 0);
+		fdt_setprop_empty(fdt, off, "rockchip,charge-leds-off-at-full");
+		fdt_setprop_empty(fdt, off, "rockchip,screen-off-at-start");
+	}
+
+	off = fdt_path_offset(fdt, "/i2c@ff200000/pmic@20/battery");
+	if (off >= 0) {
+		fdt_setprop_u32(fdt, off, "rockchip,charger-detect-timeout-ms", 3000);
+		fdt_setprop_string(fdt, off, "rockchip,charger-detect-source", "pmic");
+		fdt_setprop_empty(fdt, off, "rockchip,usb-input-init");
+	}
+}
+
+/* extlinux.conf 里 "FDT /xxx.dtb" 就是内核 DTB, 复用它 */
+static int read_extlinux_fdt_path(char *path, int size)
+{
+	struct blk_desc *desc = rockchip_get_bootdev();
+	const char *cmd = "part list ${devtype} ${devnum} -bootable devplist";
+	char *devplist, *buf, *p, *line;
+	loff_t actread = 0;
+	int part, ret;
+
+	if (!desc)
+		return -ENODEV;
+
+	if (run_command_list(cmd, -1, 0)) {
+		printf("Failed to find -bootable\n");
+		return -EINVAL;
+	}
+
+	devplist = env_get("devplist");
+	part = devplist ? simple_strtoul(devplist, NULL, 10) : 1;
+	if (fs_set_blk_dev_with_part(desc, part))
+		return -ENODEV;
+
+	buf = malloc(4096);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = fs_read("/extlinux/extlinux.conf", (ulong)buf, 0, 4095, &actread);
+	if (ret) {
+		free(buf);
+		return ret;
+	}
+	buf[actread] = '\0';
+
+	for (p = buf; (line = strsep(&p, "\n")); ) {
+		char *s = line;
+		int n = 0;
+
+		while (*s == ' ' || *s == '\t')
+			s++;
+		if (strncmp(s, "FDT", 3) || (s[3] != ' ' && s[3] != '\t'))
+			continue;
+		s += 4;
+		while (*s == ' ' || *s == '\t')
+			s++;
+		while (*s && *s != '\r' && *s != ' ' && *s != '\t' && n < size - 1)
+			path[n++] = *s++;
+		path[n] = '\0';
+		free(buf);
+		return n ? 0 : -ENOENT;
+	}
+
+	free(buf);
+	return -ENOENT;
+}
+
 static int rockchip_read_distro_dtb(void *fdt_addr)
 {
-	const char *cmd = "part list ${devtype} ${devnum} -bootable devplist";
+	const char *fixed = CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH;
+	char extlinux_path[128];
+	const char *path = fixed;
 	char *devnum, *devtype, *devplist;
 	char devnum_part[12];
 	char fdt_hex_str[19];
@@ -463,7 +567,16 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 	if (!rockchip_get_bootdev() || !fdt_addr)
 		return -ENODEV;
 
-	if (run_command_list(cmd, -1, 0)) {
+	/* 路径为空 -> 用 extlinux 里选中的内核 DTB (单 DTB, 不需要额外文件) */
+	if (!path[0]) {
+		if (read_extlinux_fdt_path(extlinux_path, sizeof(extlinux_path))) {
+			printf("Failed to get FDT from extlinux.conf\n");
+			return -ENOENT;
+		}
+		path = extlinux_path;
+	}
+
+	if (run_command_list("part list ${devtype} ${devnum} -bootable devplist", -1, 0)) {
 		printf("Failed to find -bootable\n");
 		return -EINVAL;
 	}
@@ -481,7 +594,7 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 	fs_argv[1] = devtype,
 	fs_argv[2] = devnum_part;
 	fs_argv[3] = fdt_hex_str;
-	fs_argv[4] = CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH;
+	fs_argv[4] = (char *)path;
 
 	if (do_load(NULL, 0, 5, fs_argv, FS_TYPE_ANY))
 		return -EIO;
@@ -489,7 +602,9 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 	if (fdt_check_header(fdt_addr))
 		return -EBADF;
 
-	printf("DTB(Distro): %s\n", CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH);
+	rk3562_charge_dtb_fixup(fdt_addr);
+
+	printf("DTB(Distro): %s\n", path);
 
 	return 0;
 }

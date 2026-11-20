@@ -15,7 +15,10 @@
 #include <rtc.h>
 #include <pwm.h>
 #include <asm/arch/rockchip_smccc.h>
+#include <asm/gpio.h>
 #include <asm/suspend.h>
+#include <dm/ofnode.h>
+#include <linux/delay.h>
 #include <linux/input.h>
 #include <power/charge_display.h>
 #include <power/charge_animation.h>
@@ -42,6 +45,31 @@ DECLARE_GLOBAL_DATA_PTR;
 
 #define LED_CHARGING_NAME			"battery_charging"
 #define LED_CHARGING_FULL_NAME			"battery_full"
+
+/*
+ * 关机插充电器时震动一下: 从手柄节点的 rumble-gpios 取马达 GPIO.
+ * 没有该属性/节点的机型直接跳过 (多机型通用).
+ */
+static void charge_vibrate(int ms)
+{
+#ifdef CONFIG_DM_GPIO
+	struct gpio_desc gpio;
+	ofnode node;
+
+	node = ofnode_path("/play_joystick");
+	if (!ofnode_valid(node))
+		return;
+
+	if (gpio_request_by_name_nodev(node, "rumble-gpios", 0, &gpio,
+				       GPIOD_IS_OUT))
+		return;
+
+	dm_gpio_set_value(&gpio, 1);
+	mdelay(ms);
+	dm_gpio_set_value(&gpio, 0);
+	dm_gpio_free(gpio.dev, &gpio);
+#endif
+}
 
 struct charge_image {
 	const char *name;
@@ -728,6 +756,9 @@ static int charge_animation_show(struct udevice *dev)
 #else
 	printf("Enter U-Boot charging mode\n");
 #endif
+
+	/* Enter charge: vibrate 1s as plug-in feedback */
+	charge_vibrate(1000);
 
 	charge_start = get_timer(0);
 	delta = get_timer(0);

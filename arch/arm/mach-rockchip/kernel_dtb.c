@@ -13,8 +13,37 @@
 #include <dm/uclass-internal.h>
 #include <asm/arch/hotkey.h>
 #include <asm/arch/resource_img.h>
+#include <asm/gpio.h>
+#include <dm/ofnode.h>
 
 DECLARE_GLOBAL_DATA_PTR;
+
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+/*
+ * fan-vcc 使能脚在 U-Boot 里没有 consumer, pwm-fan 不会 probe, 引脚默认/
+ * 外部上拉可能让风扇电源常开 (关机充电风扇转). 这里显式拉低; Linux 启动
+ * 后 pwm-fan probe 会自己 regulator_enable, 不受影响.
+ */
+static void rk3562_fan_vcc_force_off(void)
+{
+	struct gpio_desc gpio;
+	ofnode node = ofnode_path("/fan-vcc");
+	int ret;
+
+	if (!ofnode_valid(node))
+		return;
+
+	ret = gpio_request_by_name_nodev(node, "gpios", 0, &gpio, GPIOD_IS_OUT);
+	if (ret) {
+		printf("fan-vcc: gpio request failed (%d)\n", ret);
+		return;
+	}
+
+	dm_gpio_set_value(&gpio, 0);
+	dm_gpio_free(gpio.dev, &gpio);
+	printf("fan-vcc: forced off\n");
+}
+#endif
 
 #ifdef CONFIG_USING_KERNEL_DTB_V2
 static int dm_rm_kernel_dev(void)
@@ -372,6 +401,11 @@ dtb_okay:
 	gd->of_root_f = gd->of_root;
 	of_live_build((void *)gd->fdt_blob, (struct device_node **)&gd->of_root);
 	dm_scan_fdt((void *)gd->fdt_blob, false);
+
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/* live tree 已就绪: 把 fan-vcc 使能脚拉低, 避免关机充电风扇转 */
+	rk3562_fan_vcc_force_off();
+#endif
 
 #ifdef CONFIG_USING_KERNEL_DTB_V2
 	dm_rm_kernel_dev();

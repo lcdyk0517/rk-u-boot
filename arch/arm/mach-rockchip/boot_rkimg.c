@@ -468,13 +468,17 @@ static void rk3562_charge_dtb_fixup(void *fdt)
 	 * 会把它打开, 关机充电时风扇就转. 去掉该属性; Linux 侧 pwm-fan 通过
 	 * fan-supply 自己 enable, 不受影响.
 	 */
-	for (off = fdt_next_node(fdt, 0, NULL); off >= 0;
-	     off = fdt_next_node(fdt, off, NULL)) {
-		const char *name = fdt_get_name(fdt, off, NULL);
+	{
+		int depth = 0;
 
-		if (name && strstr(name, "fan") &&
-		    fdt_getprop(fdt, off, "regulator-boot-on", NULL))
-			fdt_delprop(fdt, off, "regulator-boot-on");
+		for (off = fdt_next_node(fdt, 0, &depth); off >= 0;
+		     off = fdt_next_node(fdt, off, &depth)) {
+			const char *name = fdt_get_name(fdt, off, NULL);
+
+			if (name && strstr(name, "fan") &&
+			    fdt_getprop(fdt, off, "regulator-boot-on", NULL))
+				fdt_delprop(fdt, off, "regulator-boot-on");
+		}
 	}
 
 	off = fdt_path_offset(fdt, "/charge-animation");

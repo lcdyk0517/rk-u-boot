@@ -205,6 +205,8 @@ CONFIG_OPTEE_ALWAYS_USE_SECURITY_PARTITION=y
 # (single-DTB charging), and drives the LED MCU charge indicators.
 CONFIG_ROCKCHIP_EARLY_DISTRO_DTB=y
 CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH=""
+# logo.bmp and the charge animation frames are plain files on that partition.
+CONFIG_ROCKCHIP_DISTRO_LOGO=y
 CONFIG_CMD_LED=y
 CONFIG_LED=y
 CONFIG_LED_GPIO=y

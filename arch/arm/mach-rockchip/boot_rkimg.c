@@ -454,6 +454,24 @@ static int fdt_check_hash(void *fdt_addr, u32 fdt_size,
 
 #if defined(CONFIG_ROCKCHIP_EARLY_DISTRO_DTB)
 /*
+ * 注入失败不能静默: 关机充电依赖这些属性, 写不进去必须在串口上看得到.
+ * 内核 DTB 是 dtc 直接输出的, 没有空闲空间, 调用方要先 fdt_open_into 扩容.
+ */
+static void charge_setprop(void *fdt, int node, const char *name,
+			   const void *val, int len)
+{
+	if (fdt_setprop(fdt, node, name, val, len))
+		printf("charge dtb: failed to set %s\n", name);
+}
+
+static void charge_setprop_u32(void *fdt, int node, const char *name, u32 val)
+{
+	fdt32_t v = cpu_to_fdt32(val);
+
+	charge_setprop(fdt, node, name, &v, sizeof(v));
+}
+
+/*
  * 单 DTB 方案: extlinux 指定的内核 DTB 同时作为 U-Boot 的板级树, 充电相关的
  * 属性在这里运行时注入, 不再单独维护一份 rk3562-charge.dtb.
  * 内核不认识这些属性, 不影响 Linux; 充电灯由 led-3562 驱动按 label 暴露
@@ -481,36 +499,106 @@ static void rk3562_charge_dtb_fixup(void *fdt)
 		}
 	}
 
+	/*
+	 * 不注入 rockchip,screen-off-at-start: 单 DTB 路径插电就显示充电动画.
+	 * 需要关屏充电的机型在自己的 charge.dtso 里设置, fixup 只加不删.
+	 */
 	off = fdt_path_offset(fdt, "/charge-animation");
 	if (off >= 0) {
-		fdt_setprop_u32(fdt, off, "rockchip,uboot-charge-on", 1);
-		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-auto", 0);
-		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-level", 1);
-		fdt_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-voltage", 3350);
-		fdt_setprop_u32(fdt, off, "rockchip,charged-led-min-soc", 90);
-		fdt_setprop_u32(fdt, off, "rockchip,auto-wakeup-interval", 5);
-		fdt_setprop_u32(fdt, off, "rockchip,auto-wakeup-screen-invert", 0);
-		fdt_setprop_u32(fdt, off, "rockchip,system-suspend", 0);
-		fdt_setprop_empty(fdt, off, "rockchip,charge-leds-off-at-full");
-		fdt_setprop_empty(fdt, off, "rockchip,screen-off-at-start");
+		charge_setprop_u32(fdt, off, "rockchip,uboot-charge-on", 1);
+		charge_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-auto",
+				   0);
+		charge_setprop_u32(fdt, off, "rockchip,uboot-exit-charge-level",
+				   1);
+		charge_setprop_u32(fdt, off,
+				   "rockchip,uboot-exit-charge-voltage", 3350);
+		charge_setprop_u32(fdt, off, "rockchip,charged-led-min-soc",
+				   90);
+		charge_setprop_u32(fdt, off, "rockchip,auto-wakeup-interval",
+				   5);
+		charge_setprop_u32(fdt, off,
+				   "rockchip,auto-wakeup-screen-invert", 0);
+		charge_setprop_u32(fdt, off, "rockchip,system-suspend", 0);
+		charge_setprop(fdt, off, "rockchip,charge-leds-off-at-full",
+			       NULL, 0);
 	}
 
 	off = fdt_path_offset(fdt, "/i2c@ff200000/pmic@20/battery");
 	if (off >= 0) {
-		fdt_setprop_u32(fdt, off, "rockchip,charger-detect-timeout-ms", 3000);
-		fdt_setprop_string(fdt, off, "rockchip,charger-detect-source", "pmic");
-		fdt_setprop_empty(fdt, off, "rockchip,usb-input-init");
+		charge_setprop_u32(fdt, off,
+				   "rockchip,charger-detect-timeout-ms", 3000);
+		charge_setprop(fdt, off, "rockchip,charger-detect-source",
+			       "pmic", strlen("pmic") + 1);
+		charge_setprop(fdt, off, "rockchip,usb-input-init", NULL, 0);
 	}
 }
 
-/* extlinux.conf 里 "FDT /xxx.dtb" 就是内核 DTB, 复用它 */
-static int read_extlinux_fdt_path(char *path, int size)
+/*
+ * logo,rotate 是显示驱动现成的属性 (单位是度, 90 顺时针, 270 逆时针), 开机
+ * logo 和充电动画都按它转. 竖屏机型转多少由 extlinux 的 fbcon=rotate:N 决定,
+ * 写进每个带 logo,uboot 的路由节点; DT 里显式写了的机型不动.
+ */
+static void rk3562_logo_rotate_fixup(void *fdt, int rotate)
+{
+	int routes, off;
+
+	if (!rotate)
+		return;
+
+	routes = fdt_path_offset(fdt, "/display-subsystem/route");
+	if (routes < 0)
+		return;
+
+	fdt_for_each_subnode(off, fdt, routes) {
+		const char *status = fdt_getprop(fdt, off, "status", NULL);
+
+		if (!fdt_getprop(fdt, off, "logo,uboot", NULL) ||
+		    fdt_getprop(fdt, off, "logo,rotate", NULL) ||
+		    (status && !strcmp(status, "disabled")))
+			continue;
+		if (fdt_setprop_u32(fdt, off, "logo,rotate", rotate))
+			printf("dtb: failed to set logo,rotate\n");
+		else
+			printf("logo,rotate: %d\n", rotate);
+	}
+}
+
+#define EXTLINUX_CONF_SIZE	(16 * 1024)
+
+/*
+ * 竖屏机型在 cmdline 里用 fbcon=rotate:N 转控制台 (1 顺时针 90 度, 2 倒置
+ * 180 度, 3 逆时针 270 度), logo 跟着转同样的角度. 返回角度 (度), 没写为 0.
+ */
+static int extlinux_logo_rotate(const char *line)
+{
+	const char *p = strstr(line, "fbcon=rotate:");
+
+	while (p) {
+		if ((p == line || p[-1] == ' ') &&
+		    p[13] >= '0' && p[13] <= '3' &&
+		    (p[14] == ' ' || p[14] == '\t' || p[14] == '\r' ||
+		     p[14] == '\0'))
+			return (p[13] - '0') * 90;
+		p = strstr(p + 1, "fbcon=rotate:");
+	}
+
+	return 0;
+}
+
+/*
+ * extlinux.conf 里 "FDT /xxx.dtb" 就是内核 DTB, 复用它; 顺便取出
+ * "APPEND ... fbcon=rotate:N" 的角度. 两样都取第一个出现的.
+ */
+static int read_extlinux_conf(char *path, int size, int *rotate)
 {
 	struct blk_desc *desc = rockchip_get_bootdev();
 	const char *cmd = "part list ${devtype} ${devnum} -bootable devplist";
 	char *devplist, *buf, *p, *line;
 	loff_t actread = 0;
 	int part, ret;
+
+	*path = '\0';
+	*rotate = 0;
 
 	if (!desc)
 		return -ENODEV;
@@ -521,15 +609,17 @@ static int read_extlinux_fdt_path(char *path, int size)
 	}
 
 	devplist = env_get("devplist");
-	part = devplist ? simple_strtoul(devplist, NULL, 10) : 1;
+	/* devplist 是 "part list -bootable" 写入的十六进制分区号列表 */
+	part = devplist ? simple_strtoul(devplist, NULL, 16) : 1;
 	if (fs_set_blk_dev_with_part(desc, part))
 		return -ENODEV;
 
-	buf = malloc(4096);
+	buf = malloc(EXTLINUX_CONF_SIZE);
 	if (!buf)
 		return -ENOMEM;
 
-	ret = fs_read("/extlinux/extlinux.conf", (ulong)buf, 0, 4095, &actread);
+	ret = fs_read("/extlinux/extlinux.conf", (ulong)buf, 0,
+		      EXTLINUX_CONF_SIZE - 1, &actread);
 	if (ret) {
 		free(buf);
 		return ret;
@@ -542,20 +632,39 @@ static int read_extlinux_fdt_path(char *path, int size)
 
 		while (*s == ' ' || *s == '\t')
 			s++;
-		if (strncmp(s, "FDT", 3) || (s[3] != ' ' && s[3] != '\t'))
-			continue;
-		s += 4;
-		while (*s == ' ' || *s == '\t')
-			s++;
-		while (*s && *s != '\r' && *s != ' ' && *s != '\t' && n < size - 1)
-			path[n++] = *s++;
-		path[n] = '\0';
-		free(buf);
-		return n ? 0 : -ENOENT;
+		if (!*path && !strncmp(s, "FDT", 3) &&
+		    (s[3] == ' ' || s[3] == '\t')) {
+			s += 4;
+			while (*s == ' ' || *s == '\t')
+				s++;
+			while (*s && *s != '\r' && *s != ' ' && *s != '\t' &&
+			       n < size - 1)
+				path[n++] = *s++;
+			path[n] = '\0';
+		} else if (!*rotate && !strncmp(s, "APPEND", 6) &&
+			   (s[6] == ' ' || s[6] == '\t')) {
+			*rotate = extlinux_logo_rotate(s);
+		}
+
+		if (*path && *rotate)
+			break;
 	}
 
 	free(buf);
-	return -ENOENT;
+
+	return *path ? 0 : -ENOENT;
+}
+
+/*
+ * "part list -bootable" 把所有带 bootable 标志的分区号 (十六进制, 空格分隔)
+ * 都写进 devplist, "1:3 5" 不是合法的分区. 只取第一个, distro boot 也是先从
+ * 第一个 bootable 分区找 extlinux.
+ */
+static int distro_first_part_len(const char *devplist)
+{
+	const char *sp = strchr(devplist, ' ');
+
+	return sp ? sp - devplist : strlen(devplist);
 }
 
 static int rockchip_read_distro_dtb(void *fdt_addr)
@@ -567,13 +676,16 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 	char devnum_part[12];
 	char fdt_hex_str[19];
 	char *fs_argv[5];
+	int rotate = 0;
+	int ret;
 
 	if (!rockchip_get_bootdev() || !fdt_addr)
 		return -ENODEV;
 
 	/* 路径为空 -> 用 extlinux 里选中的内核 DTB (单 DTB, 不需要额外文件) */
 	if (!path[0]) {
-		if (read_extlinux_fdt_path(extlinux_path, sizeof(extlinux_path))) {
+		if (read_extlinux_conf(extlinux_path, sizeof(extlinux_path),
+				       &rotate)) {
 			printf("Failed to get FDT from extlinux.conf\n");
 			return -ENOENT;
 		}
@@ -591,7 +703,8 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 
 	devtype = env_get("devtype");
 	devnum = env_get("devnum");
-	sprintf(devnum_part, "%s:%s", devnum, devplist);
+	snprintf(devnum_part, sizeof(devnum_part), "%s:%.*s", devnum,
+		 distro_first_part_len(devplist), devplist);
 	sprintf(fdt_hex_str, "0x%lx", (ulong)fdt_addr);
 
 	fs_argv[0] = "load";
@@ -606,11 +719,76 @@ static int rockchip_read_distro_dtb(void *fdt_addr)
 	if (fdt_check_header(fdt_addr))
 		return -EBADF;
 
+	/*
+	 * 内核 DTB 没有空闲空间, 直接注入属性会 FDT_ERR_NOSPACE. 先就地扩容;
+	 * rockchip_read_dtb_file() 随后按新的 totalsize 为 FDT 预留
+	 * CONFIG_SYS_FDT_PAD, 所以这里最多只能扩这么多.
+	 */
+	ret = fdt_open_into(fdt_addr, fdt_addr,
+			    fdt_totalsize(fdt_addr) + CONFIG_SYS_FDT_PAD);
+	if (ret) {
+		printf("Failed to resize dtb: %s\n", fdt_strerror(ret));
+		return ret;
+	}
+
 	rk3562_charge_dtb_fixup(fdt_addr);
+	rk3562_logo_rotate_fixup(fdt_addr, rotate);
 
 	printf("DTB(Distro): %s\n", path);
 
 	return 0;
+}
+
+/*
+ * 从 early distro dtb 所在的 bootable 分区读一个文件. 原厂把 logo.bmp 和充电
+ * 动画帧 battery_*.bmp 当普通文件放在那里, 而不是打进 resource.img; resource
+ * image 里找不到时走这里. len > 0 时最多读入 len 字节 (调用方缓冲有限).
+ */
+int rockchip_read_distro_file(void *buf, const char *name, int len)
+{
+	const char *cmd = "part list ${devtype} ${devnum} -bootable devplist";
+	char *devnum, *devtype, *devplist;
+	char devnum_part[12];
+	char addr_str[19];
+	char len_str[12];
+	char path[64];
+	char *fs_argv[6];
+	int argc = 5;
+
+	if (!rockchip_get_bootdev() || !buf || !name)
+		return -ENODEV;
+
+	if (run_command_list(cmd, -1, 0)) {
+		printf("Failed to find -bootable\n");
+		return -EINVAL;
+	}
+
+	devplist = env_get("devplist");
+	if (!devplist)
+		devplist = "1";
+
+	devtype = env_get("devtype");
+	devnum = env_get("devnum");
+	snprintf(devnum_part, sizeof(devnum_part), "%s:%.*s", devnum,
+		 distro_first_part_len(devplist), devplist);
+	snprintf(addr_str, sizeof(addr_str), "0x%lx", (ulong)buf);
+	snprintf(path, sizeof(path), "/%s", name);
+
+	fs_argv[0] = "load";
+	fs_argv[1] = devtype;
+	fs_argv[2] = devnum_part;
+	fs_argv[3] = addr_str;
+	fs_argv[4] = path;
+	if (len > 0) {
+		snprintf(len_str, sizeof(len_str), "0x%x", len);
+		fs_argv[5] = len_str;
+		argc = 6;
+	}
+
+	if (do_load(NULL, 0, argc, fs_argv, FS_TYPE_ANY))
+		return -EIO;
+
+	return env_get_ulong("filesize", 16, 0);
 }
 #endif
 

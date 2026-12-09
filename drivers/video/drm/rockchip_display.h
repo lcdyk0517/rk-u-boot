@@ -367,6 +367,7 @@ struct display_state {
 	int logo_mode;
 	int charge_logo_mode;
 	int logo_rotate;
+	bool logo_fit;
 	void *mem_base;
 	int mem_size;
 

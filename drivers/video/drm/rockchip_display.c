@@ -905,6 +905,53 @@ check_fail:
 	return ret;
 }
 
+/*
+ * Scale the logo in proportion until one of its edges reaches the screen, and
+ * center it. The VOP window enlarges at most 8x: rockchip_vop2_plane_check()
+ * rejects anything beyond that and the logo would not be shown at all, so a
+ * very small logo stays smaller than the screen. Sizes are kept even, which
+ * the scaler asks for when scaling down. Returns false when the logo is too
+ * small to be scaled; the caller then shows it unscaled.
+ */
+static bool logo_fit_rect(struct crtc_state *crtc_state, int hdisplay,
+			  int vdisplay)
+{
+	int src_w = crtc_state->src_rect.w;
+	int src_h = crtc_state->src_rect.h;
+	int dst_w, dst_h;
+
+	/*
+	 * Take the smaller of the two scales, so that the logo fits on the
+	 * screen and one of its edges reaches it: the screen width limits
+	 * when hdisplay / src_w <= vdisplay / src_h.
+	 */
+	if ((u64)src_h * hdisplay <= (u64)src_w * vdisplay) {
+		dst_w = hdisplay;
+		dst_h = (u64)src_h * hdisplay / src_w;
+	} else {
+		dst_h = vdisplay;
+		dst_w = (u64)src_w * vdisplay / src_h;
+	}
+	if (dst_w > src_w * 8) {
+		dst_w = src_w * 8;
+		dst_h = src_h * 8;
+	}
+	dst_w &= ~1;
+	dst_h &= ~1;
+
+	if (src_w < 4 || src_h < 4 || dst_w < 4 || dst_h < 4)
+		return false;
+
+	crtc_state->crtc_rect.x = (hdisplay - dst_w) / 2;
+	crtc_state->crtc_rect.y = (vdisplay - dst_h) / 2;
+	crtc_state->crtc_rect.w = dst_w;
+	crtc_state->crtc_rect.h = dst_h;
+
+	printf("logo: %dx%d scaled to %dx%d\n", src_w, src_h, dst_w, dst_h);
+
+	return true;
+}
+
 static int display_logo(struct display_state *state)
 {
 	struct crtc_state *crtc_state = &state->crtc_state;
@@ -964,7 +1011,8 @@ static int display_logo(struct display_state *state)
 		crtc_state->crtc_rect.y = 0;
 		crtc_state->crtc_rect.w = hdisplay;
 		crtc_state->crtc_rect.h = vdisplay;
-	} else {
+	} else if (!state->logo_fit ||
+		   !logo_fit_rect(crtc_state, hdisplay, vdisplay)) {
 		if (crtc_state->src_rect.w >= hdisplay) {
 			crtc_state->crtc_rect.x = 0;
 			crtc_state->crtc_rect.w = hdisplay;
@@ -1069,7 +1117,8 @@ static int display_bmp(struct display_state *state)
 		crtc_state->crtc_rect.y = 0;
 		crtc_state->crtc_rect.w = hdisplay;
 		crtc_state->crtc_rect.h = vdisplay;
-	} else {
+	} else if (!state->logo_fit ||
+		   !logo_fit_rect(crtc_state, hdisplay, vdisplay)) {
 		if (crtc_state->src_rect.w >= hdisplay) {
 			crtc_state->crtc_rect.x = 0;
 			crtc_state->crtc_rect.w = hdisplay;
@@ -1416,7 +1465,17 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name, uintptr_t
 		memcpy(bmp_data, (void *)addr, MAX_IMAGE_BYTES);
 	} else {
 		len = rockchip_read_resource_file(bmp_data, bmp_name, 0, MAX_IMAGE_BYTES);
-		if (len < 0) {
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+		/*
+		 * Some vendors keep logo.bmp and the charge animation frames
+		 * as plain files on the bootable partition, not in
+		 * resource.img.
+		 */
+		if (len < 0)
+			len = rockchip_read_distro_file(bmp_data, bmp_name,
+							MAX_IMAGE_BYTES);
+#endif
+		if (len <= 0) {
 			ret = -EINVAL;
 			goto free_bmp_data;
 		}
@@ -1656,6 +1715,7 @@ int rockchip_show_bmp_by_address(const char *bmp, uintptr_t addr)
 
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->charge_logo_mode;
+		s->logo_fit = false;
 		if (load_bmp_logo(&s->logo, bmp, addr))
 			continue;
 		ret = display_bmp(s);
@@ -1677,6 +1737,10 @@ int rockchip_show_bmp(const char *bmp)
 
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->charge_logo_mode;
+		/* the charge frames take the same rotation as the boot logo */
+		s->logo.rotate = s->logo_rotate;
+		/* but keep their size, whatever was shown before */
+		s->logo_fit = false;
 		if (load_bmp_logo(&s->logo, bmp, 0))
 			continue;
 		if (!s->is_init)
@@ -1698,6 +1762,8 @@ int rockchip_show_logo(void)
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->logo_mode;
 		s->logo.rotate = s->logo_rotate;
+		/* the boot logo fills the screen in proportion; frames keep their size */
+		s->logo_fit = true;
 		if (load_bmp_logo(&s->logo, s->ulogo_name, 0)) {
 			printf("failed to display uboot logo\n");
 		} else {

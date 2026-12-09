@@ -996,6 +996,15 @@ config ROCKCHIP_EARLY_DISTRO_DTB_PATH
 	string "/rk-kernel.dtb"
 	help
 	  "DTB file path in the bootable partition image"
+
+config ROCKCHIP_DISTRO_LOGO
+	bool "Read logo and charge images from the distro boot partition"
+	default n
+	help
+	  Some devices keep logo.bmp and the charge animation frames
+	  (battery_*.bmp) as plain files in the first bootable partition
+	  instead of packing them into resource.img. Read them from there
+	  when the resource image has no such entry.
 endif
 
 config ROCKCHIP_HWID_DTB

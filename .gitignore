@@ -18,6 +18,8 @@
 *.elf
 *.swp
 *.bin
+# except the RK3562 DDR loaders, which are versioned build inputs
+!third_party/rkbin/loader/*.bin
 *.patch
 *.cfgtmp
 *.img

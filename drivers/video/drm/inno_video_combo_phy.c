@@ -203,6 +203,7 @@ enum soc_type {
 	PX30S_VIDEO_PHY,
 	RK3128_VIDEO_PHY,
 	RK3368_VIDEO_PHY,
+	RK3562_VIDEO_PHY,
 	RK3568_VIDEO_PHY,
 	RK3572_VIDEO_PHY,
 };
@@ -389,6 +390,15 @@ struct inno_video_phy {
 	u32 lvds_vcom;
 	u32 lvds_vod;
 };
+
+static bool inno_video_phy_is_rk3562(struct inno_video_phy *inno)
+{
+	ulong data = dev_get_driver_data(inno->dev);
+	struct inno_video_phy_plat_data *plat_data =
+		(struct inno_video_phy_plat_data *)data;
+
+	return plat_data->soc_type == RK3562_VIDEO_PHY;
+}
 
 enum {
 	REGISTER_PART_ANALOG,
@@ -607,7 +617,8 @@ static void inno_mipi_dphy_timing_init(struct inno_video_phy *inno)
 	 * The value of counter for HS Tclk-post
 	 * Tclk-post = Tpin_txbyteclkhs * value
 	 */
-	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ)
+	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ &&
+	    !inno_video_phy_is_rk3562(inno))
 		clk_post = timing->hs_clk_post;
 	else
 		clk_post = DIV_ROUND_UP(cfg->clk_post, t_txbyteclkhs);
@@ -1096,10 +1107,26 @@ static int inno_video_phy_configure(struct phy *phy, union phy_configure_opts *p
 
 	memcpy(&inno->dphy_cfg, opts, sizeof(inno->dphy_cfg));
 
-	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ)
+	if (inno_video_phy_is_rk3562(inno)) {
+		/*
+		 * Same setup as the kernel's phy-rockchip-inno-dsidphy.c:
+		 * prediv/fbdiv only, so the VCO runs at twice the lane rate
+		 * and a divide-by-two gives the output. The kernel's D-PHY
+		 * defaults also start from a 50ns LPX for the turnaround
+		 * times, not the 60ns of the generic helper.
+		 */
+		inno_video_phy_max_1ghz_or_1_5ghz_pll_round_rate(
+			inno, fin, cfg->hs_clk_rate);
+		inno->pll.lowfre_en = true;
+		inno->pll.postdiv = 1;
+		inno->dphy_cfg.ta_get = 5 * 50000;
+		inno->dphy_cfg.ta_go = 4 * 50000;
+		inno->dphy_cfg.ta_sure = 50000;
+	} else if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ) {
 		inno_video_phy_max_2_5ghz_or_4_5ghz_pll_round_rate(inno, fin, cfg->hs_clk_rate);
-	else
+	} else {
 		inno_video_phy_max_1ghz_or_1_5ghz_pll_round_rate(inno, fin, cfg->hs_clk_rate);
+	}
 
 	dev_dbg(phy->dev, "fin=%lu, fout=%llu, prediv=%u, fbdiv=%u\n",
 		fin, fout, inno->pll.prediv, inno->pll.fbdiv);
@@ -1189,6 +1216,18 @@ static struct inno_video_phy_plat_data rk3568_inno_video_phy_driver_data = {
 	.info = &inno_video_mipi_dphy_max_2_5GHz,
 };
 
+/*
+ * RK3562 nodes list "rockchip,rk3562-video-phy" ahead of the rk3568
+ * fallback. The kernel drives this phy with phy-rockchip-inno-dsidphy.c,
+ * whose PLL keeps the VCO at twice the lane rate; the generic 2.5G search
+ * runs it two to four times faster for the panels on this SoC, and the
+ * RG52mini panel does not lock onto that.
+ */
+static struct inno_video_phy_plat_data rk3562_inno_video_phy_driver_data = {
+	.soc_type = RK3562_VIDEO_PHY,
+	.info = &inno_video_mipi_dphy_max_2_5GHz,
+};
+
 static struct inno_video_phy_plat_data rk3572_inno_video_phy_driver_data = {
 	.soc_type = RK3572_VIDEO_PHY,
 	.info = &inno_video_mipi_dphy_max_4_5GHz,
@@ -1210,6 +1249,10 @@ static const struct udevice_id inno_video_phy_ids[] = {
 	{
 		.compatible = "rockchip,rk3368-video-phy",
 		.data = (ulong)&rk3368_inno_video_phy_driver_data,
+	},
+	{
+		.compatible = "rockchip,rk3562-video-phy",
+		.data = (ulong)&rk3562_inno_video_phy_driver_data,
 	},
 	{
 		.compatible = "rockchip,rk3568-video-phy",

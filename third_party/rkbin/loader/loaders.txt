@@ -1,0 +1,8 @@
+# RK3562 DDR loaders kept in the tree, one per line: <file> TAB <description>.
+# build_16m.sh shows them in this order and takes the first one as the default.
+# SHA256SUMS next to this file covers every loader listed here.
+rk3562_ddr_920MHz_v1.10.bin	920 MHz, DDR firmware v1.10 (default; what the dArkOS images use)
+rk3562_ddr_1056MHz_v1.10.bin	1056 MHz, DDR firmware v1.10
+rk3562_ddr_1332MHz_v1.10.bin	1332 MHz, DDR firmware v1.10
+rk3562_ddr_1392MHz_v1.10.bin	1392 MHz, DDR firmware v1.10 (byte-identical to the 1332 MHz v1.10 file)
+rk3562_ddr_1560MHz_v1.10.bin	1560 MHz, DDR firmware v1.10 (byte-identical to the 1332 MHz v1.10 file)

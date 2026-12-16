@@ -386,6 +386,11 @@ struct inno_video_phy {
 
 		unsigned long rate;
 	} pll;
+	/*
+	 * PX30S: the video PHY of the RK3326S has the timing table of the
+	 * 2.5GHz generation, but its PLL is programmed as the one of 1GHz.
+	 */
+	bool px30s;
 	u32 lvds_vcom;
 	u32 lvds_vod;
 };
@@ -490,11 +495,25 @@ static void inno_mipi_dphy_max_2_5ghz_pll_enable(struct inno_video_phy *inno)
 			REG_FBDIV_HI_MASK, REG_FBDIV_HI(inno->pll.fbdiv >> 8));
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x04,
 			REG_FBDIV_LO_MASK, REG_FBDIV_LO(inno->pll.fbdiv));
-	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x08,
-			PLL_POST_DIV_ENABLE_MASK, PLL_POST_DIV_ENABLE(inno->pll.lowfre_en));
-	if (inno->pll.lowfre_en)
-		phy_update_bits(inno, REGISTER_PART_ANALOG, 0x2a,
-				REG_POSTDIV_MASK, REG_POSTDIV(inno->pll.postdiv));
+	if (inno->px30s) {
+		/*
+		 * PX30S: the output of the VCO is divided by two always and
+		 * the PLL was calculated that way (VCO = 2 * rate), as the
+		 * driver of the kernel (phy-rockchip-inno-dsidphy.c, PX30S)
+		 * does it; it never writes the register of the post divider.
+		 * The scheme below, the one of the PHYs of the next generation
+		 * (VCO 1 .. 3 GHz, post divider), gives twice that VCO for a
+		 * rate under 500MHz.
+		 */
+		phy_update_bits(inno, REGISTER_PART_ANALOG, 0x08,
+				PLL_POST_DIV_ENABLE_MASK, BIT(5));
+	} else {
+		phy_update_bits(inno, REGISTER_PART_ANALOG, 0x08,
+				PLL_POST_DIV_ENABLE_MASK, PLL_POST_DIV_ENABLE(inno->pll.lowfre_en));
+		if (inno->pll.lowfre_en)
+			phy_update_bits(inno, REGISTER_PART_ANALOG, 0x2a,
+					REG_POSTDIV_MASK, REG_POSTDIV(inno->pll.postdiv));
+	}
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x0b,
 			CLOCK_LANE_VOD_RANGE_SET_MASK,
 			CLOCK_LANE_VOD_RANGE_SET(VOD_MAX_RANGE));
@@ -607,7 +626,7 @@ static void inno_mipi_dphy_timing_init(struct inno_video_phy *inno)
 	 * The value of counter for HS Tclk-post
 	 * Tclk-post = Tpin_txbyteclkhs * value
 	 */
-	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ)
+	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ && !inno->px30s)
 		clk_post = timing->hs_clk_post;
 	else
 		clk_post = DIV_ROUND_UP(cfg->clk_post, t_txbyteclkhs);
@@ -1096,7 +1115,7 @@ static int inno_video_phy_configure(struct phy *phy, union phy_configure_opts *p
 
 	memcpy(&inno->dphy_cfg, opts, sizeof(inno->dphy_cfg));
 
-	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ)
+	if (inno->mipi_dphy_info->phy_max_rate >= MAX_2_5GHZ && !inno->px30s)
 		inno_video_phy_max_2_5ghz_or_4_5ghz_pll_round_rate(inno, fin, cfg->hs_clk_rate);
 	else
 		inno_video_phy_max_1ghz_or_1_5ghz_pll_round_rate(inno, fin, cfg->hs_clk_rate);
@@ -1135,8 +1154,11 @@ static int inno_video_phy_probe(struct udevice *dev)
 
 	inno->dev = dev;
 	inno->mipi_dphy_info = plat_data->info;
-	if (soc_is_px30s())
+	inno->px30s = plat_data->soc_type == PX30S_VIDEO_PHY;
+	if (soc_is_px30s()) {
+		inno->px30s = true;
 		inno->mipi_dphy_info = &inno_video_mipi_dphy_max_2_5GHz;
+	}
 
 	inno->lanes = ofnode_read_u32_default(dev->node, "inno,lanes", 4);
 	inno->lvds_vcom = ofnode_read_u32_default(dev->node, "inno,lvds-vcom", 950);

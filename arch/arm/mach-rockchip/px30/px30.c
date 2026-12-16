@@ -8,6 +8,7 @@
 #include <dm.h>
 #include <fdt_support.h>
 #include <asm/io.h>
+#include <asm/arch/boot_mode.h>
 #include <asm/arch/cru_px30.h>
 #include <asm/arch/grf_px30.h>
 #include <asm/arch/hardware.h>
@@ -783,8 +784,49 @@ static int fdt_fixup_regulator(const void *blob)
 	return 0;
 }
 
+/*
+ * "uboot.fixup=scmi" in the append line of extlinux.conf asks for the
+ * CPU and the GPU clock of the kernel through SCMI, the way the EVB of
+ * the PX30S does it: ATF programs the PLLs. The kernel ignores the
+ * parameter. Only a DTB with the clock protocol of SCMI (#clock-cells in
+ * /firmware/scmi/protocol@14) gets it, i.e. one built by a kernel that
+ * has the SCMI clock driver (the 5.10 kernel of the consoles; the 4.4
+ * kernel has none), and only the DTB the kernel gets.
+ */
+static bool in_early_fdt_fixup;
+
+static void fdt_fixup_scmi_clocks_requested(void *blob)
+{
+	const char *request = env_get("uboot_fixup");
+	int scmi_clk_node;
+
+	if (in_early_fdt_fixup || !request || strcmp(request, "scmi"))
+		return;
+
+	if (!soc_is_px30s())
+		return;
+
+	scmi_clk_node = fdt_path_offset(blob, "/firmware/scmi/protocol@14");
+	if (scmi_clk_node < 0 ||
+	    !fdt_getprop(blob, scmi_clk_node, "#clock-cells", NULL)) {
+		printf("uboot.fixup=scmi: the DTB has no SCMI clocks, skipped\n");
+		return;
+	}
+
+	/* "/bus-apll" scales a bus clock with the CPU clock read from the CRU */
+	fdt_increase_size(blob, SZ_8K);
+	fdt_fixup_bus_apll(blob);
+	fdt_fixup_cpu_gpu_clk(blob);
+	printf("uboot.fixup=scmi: CPU and GPU clocks through SCMI\n");
+}
+
 int rk_board_fdt_fixup(const void *blob)
 {
+	if (!IS_ENABLED(CONFIG_ROCKCHIP_PX30_KERNEL_DTB_FIXUP)) {
+		fdt_fixup_scmi_clocks_requested((void *)blob);
+		return 0;
+	}
+
 	if (soc_is_px30s()) {
 		fdt_increase_size((void *)blob, SZ_8K);
 		fdt_fixup_cpu_opp_table(blob);
@@ -805,7 +847,9 @@ int rk_board_fdt_fixup(const void *blob)
 
 int rk_board_early_fdt_fixup(const void *blob)
 {
+	in_early_fdt_fixup = true;
 	rk_board_fdt_fixup(blob);
+	in_early_fdt_fixup = false;
 
 	return 0;
 }
@@ -826,11 +870,44 @@ void do_board_download(void)
 	}
 }
 
+#if !defined(CONFIG_SPL_BUILD)
+/*
+ * The kernel leaves the reboot reason in the boot mode register
+ * (BOOT_NORMAL for a plain reboot), which reads zero only after a
+ * power-on. A reboot with the charger plugged in is meant to reach the OS,
+ * and the charge animation has decided on that by now (the mode is cached).
+ * Clear the reason once used, so that a later power-on by plugging in the
+ * charger still shows the charge animation.
+ */
+int rk_board_late_init(void)
+{
+#if (CONFIG_ROCKCHIP_BOOT_MODE_REG > 0)
+	u32 mode = readl((void *)CONFIG_ROCKCHIP_BOOT_MODE_REG);
+
+	if (mode == BOOT_NORMAL || mode == BOOT_PANIC ||
+	    mode == BOOT_WATCHDOG) {
+		printf("clear reboot reason: 0x%x\n", mode);
+		writel(0, (void *)CONFIG_ROCKCHIP_BOOT_MODE_REG);
+	}
+#endif
+
+	return 0;
+}
+#endif
+
 #if !defined(CONFIG_SPL_BUILD) && defined(CONFIG_ROCKCHIP_DMC_FSP)
 int rk_board_init(void)
 {
 	struct udevice *dev;
 	u32 ret = 0;
+
+	/*
+	 * Only PX30S trains its DDR here. The DTB of an RK3326 board carries
+	 * the dmc-fsp node as well when its dtsi is shared with PX30S, and
+	 * running that training on an RK3326 is not allowed to happen.
+	 */
+	if (!soc_is_px30s())
+		return 0;
 
 	ret = uclass_get_device_by_driver(UCLASS_DMC, DM_GET_DRIVER(dmc_fsp), &dev);
 	if (ret) {

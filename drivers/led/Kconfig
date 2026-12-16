@@ -9,6 +9,15 @@ config LED
 	  can provide access to board-specific LEDs. Use of the device tree
 	  for configuration is encouraged.
 
+config LED_ARKOS4CLONE
+	bool "LED support for the Rockchip RK3326 arkos4clone-led node"
+	depends on LED && DM_GPIO
+	help
+	  U-Boot side of the arkos4clone-led node of RK3326 handhelds. The
+	  charge indicators of the node are exposed through the LED uclass
+	  with the charging labels, so that U-Boot charge mode can drive
+	  them; the kernel keeps using its own driver.
+
 config LED_BCM6328
 	bool "LED Support for BCM6328"
 	depends on LED && ARCH_BMIPS

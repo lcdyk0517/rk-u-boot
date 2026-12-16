@@ -5,18 +5,27 @@
  */
 
 #include <common.h>
+#include <linux/ctype.h>
 #include <adc.h>
 #include <android_bootloader.h>
 #include <android_image.h>
 #include <bidram.h>
 #include <bootm.h>
 #include <boot_rkimg.h>
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+#include <fat.h>
+#include <power/charge_display.h>
+#include <power/pmic.h>
+#include <power/rk8xx_pmic.h>
+#include <video_rockchip.h>
+#endif
 #include <cli.h>
 #include <crypto.h>
 #include <dm.h>
 #include <fs.h>
 #include <image.h>
 #include <key.h>
+#include <linux/libfdt.h>
 #include <mmc.h>
 #include <malloc.h>
 #include <mp_boot.h>
@@ -452,46 +461,644 @@ static int fdt_check_hash(void *fdt_addr, u32 fdt_size,
 #endif	/* CONFIG_ROCKCHIP_DTB_VERIFY */
 
 #if defined(CONFIG_ROCKCHIP_EARLY_DISTRO_DTB)
-static int rockchip_read_distro_dtb(void *fdt_addr)
+#define EXTLINUX_CONF_PATH	"/extlinux/extlinux.conf"
+#define EXTLINUX_CONF_SIZE	(16 * 1024)
+#define DISTRO_PART_FALLBACK	"1"
+#define DISTRO_PART_MAX		12
+
+static char distro_devtype[8];
+static char distro_part[DISTRO_PART_MAX];
+
+static int distro_first_part_len(const char *devplist)
+{
+	const char *sp = strchr(devplist, ' ');
+
+	return sp ? sp - devplist : strlen(devplist);
+}
+
+/*
+ * Pick the partition the distro files live in, the same way distro boot
+ * does: the first partition flagged bootable, or partition 1 when no
+ * partition has the flag (an MBR image whose boot partition was rebuilt).
+ * "part list -bootable" writes every flagged partition into devplist as
+ * hex numbers ("1:3 5" is not a valid partition), so only the first is
+ * taken. The result is found once and reused for the DTB and the logos.
+ */
+static const char *distro_boot_part(void)
 {
 	const char *cmd = "part list ${devtype} ${devnum} -bootable devplist";
-	char *devnum, *devtype, *devplist;
-	char devnum_part[12];
-	char fdt_hex_str[19];
-	char *fs_argv[5];
+	const char *devplist, *devnum;
+	int len, ret;
 
-	if (!rockchip_get_bootdev() || !fdt_addr)
-		return -ENODEV;
+	if (distro_part[0])
+		return distro_part;
 
-	if (run_command_list(cmd, -1, 0)) {
-		printf("Failed to find -bootable\n");
-		return -EINVAL;
+	if (!rockchip_get_bootdev())
+		return NULL;
+
+	ret = run_command_list(cmd, -1, 0);
+	devplist = env_get("devplist");
+	if (ret || !devplist || !*devplist) {
+		devplist = DISTRO_PART_FALLBACK;
+		printf("No -bootable partition, using partition %s\n",
+		       devplist);
 	}
 
-	devplist = env_get("devplist");
-	if (!devplist)
-		devplist = "1";
-
-	devtype = env_get("devtype");
+	len = distro_first_part_len(devplist);
 	devnum = env_get("devnum");
-	sprintf(devnum_part, "%s:%s", devnum, devplist);
-	sprintf(fdt_hex_str, "0x%lx", (ulong)fdt_addr);
+	if (!devnum || len <= 0)
+		return NULL;
+
+	ret = snprintf(distro_part, sizeof(distro_part), "%s:%.*s", devnum,
+		       len, devplist);
+	if (ret < 0 || ret >= sizeof(distro_part)) {
+		distro_part[0] = '\0';
+		return NULL;
+	}
+
+	snprintf(distro_devtype, sizeof(distro_devtype), "%s",
+		 env_get("devtype") ? : "mmc");
+
+	return distro_part;
+}
+
+/*
+ * Read "name" from the distro partition to "buf". At most "len" bytes
+ * when len > 0 (the caller's buffer is limited). Returns the length read
+ * or a negative error.
+ */
+static int distro_read_file(void *buf, const char *name, int len)
+{
+	char *fs_argv[6];
+	char addr_str[19];
+	char len_str[12];
+	char path[128];
+	int argc = 5;
+	loff_t size = 0;
+
+	if (!distro_boot_part() || !buf || !name)
+		return -ENODEV;
+
+	snprintf(path, sizeof(path), "/%s", name);
+	snprintf(addr_str, sizeof(addr_str), "0x%lx", (ulong)buf);
+
+	fs_argv[1] = distro_devtype;
+	fs_argv[2] = distro_part;
+	fs_argv[3] = path;
+
+	/*
+	 * Ask for as many bytes as the file has, at most "len": a load
+	 * that asks for more than the file has reports
+	 * "shorter than offset + len". Without a size (the file system
+	 * can't tell) "len" is asked for as before.
+	 */
+	fs_argv[0] = "size";
+	if (!do_size(NULL, 0, 4, fs_argv, FS_TYPE_ANY))
+		size = env_get_ulong("filesize", 16, 0);
+	if (len > 0 && (size > len || !size))
+		size = len;
 
 	fs_argv[0] = "load";
-	fs_argv[1] = devtype,
-	fs_argv[2] = devnum_part;
-	fs_argv[3] = fdt_hex_str;
-	fs_argv[4] = CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH;
+	fs_argv[3] = addr_str;
+	fs_argv[4] = path;
+	if (size) {
+		snprintf(len_str, sizeof(len_str), "0x%llx", size);
+		fs_argv[5] = len_str;
+		argc = 6;
+	}
 
-	if (do_load(NULL, 0, 5, fs_argv, FS_TYPE_ANY))
+	if (do_load(NULL, 0, argc, fs_argv, FS_TYPE_ANY))
 		return -EIO;
+
+	return env_get_ulong("filesize", 16, 0);
+}
+
+/*
+ * logo,rotate is an existing property of the display driver (degrees,
+ * 90 clockwise, 270 counter-clockwise); the boot logo and the charge
+ * animation are rotated by it. How far a portrait model rotates is decided
+ * by fbcon=rotate:N in extlinux.conf, written into every route node with
+ * logo,uboot. A model that states the angle in its DT is left alone.
+ */
+static void distro_logo_rotate_fixup(void *fdt, int rotate)
+{
+	int routes, off;
+
+	if (!rotate)
+		return;
+
+	routes = fdt_path_offset(fdt, "/display-subsystem/route");
+	if (routes < 0)
+		return;
+
+	fdt_for_each_subnode(off, fdt, routes) {
+		const char *status = fdt_getprop(fdt, off, "status", NULL);
+
+		if (!fdt_getprop(fdt, off, "logo,uboot", NULL) ||
+		    fdt_getprop(fdt, off, "logo,rotate", NULL) ||
+		    (status && !strcmp(status, "disabled")))
+			continue;
+		if (fdt_setprop_u32(fdt, off, "logo,rotate", rotate))
+			printf("dtb: failed to set logo,rotate\n");
+		else
+			printf("logo,rotate: %d\n", rotate);
+	}
+}
+
+/*
+ * Portrait models turn the console with fbcon=rotate:N (1 clockwise
+ * 90 degrees, 2 upside down, 3 counter-clockwise 90 degrees); the logo
+ * turns by the same angle. Returns the angle in degrees, 0 when absent.
+ * Only the line [from, end) is looked at.
+ */
+static int extlinux_logo_rotate(const char *from, const char *end)
+{
+	const char *p;
+
+	for (p = from; end - p > 13; p++) {
+		if ((p == from || p[-1] == ' ') &&
+		    !strncmp(p, "fbcon=rotate:", 13) &&
+		    p[13] >= '0' && p[13] <= '3' &&
+		    (p + 14 == end || p[14] == ' ' || p[14] == '\t' ||
+		     p[14] == '\r'))
+			return (p[13] - '0') * 90;
+	}
+
+	return 0;
+}
+
+/*
+ * Keyword match on the first word [key, key_end) of a line, case-insensitive
+ * like the keywords of distro boot.
+ */
+static int extlinux_keyword(const char *key, const char *key_end,
+			    const char *name)
+{
+	while (key < key_end && *name &&
+	       tolower((unsigned char)*key) == *name)
+		key++, name++;
+
+	return key == key_end && !*name;
+}
+
+/*
+ * "fdt /xxx.dtb" in extlinux.conf is the kernel DTB, reused for U-Boot;
+ * the angle of "append ... fbcon=rotate:N" is taken on the way. The first
+ * occurrence of each wins, as in distro boot's first label.
+ */
+/*
+ * The value of "uboot.fixup=<requests>" in [from, end), the append line:
+ * comma separated requests of what U-Boot has to rewrite in the kernel
+ * DTB or hand over; see fixup_requested(). The kernel ignores the
+ * parameter. An empty string if absent.
+ */
+static void extlinux_uboot_fixup(const char *from, const char *end,
+				 char *value, int size)
+{
+	const char *key = "uboot.fixup=";
+	const char *p, *v;
+	int klen = strlen(key);
+	int n = 0;
+
+	*value = '\0';
+
+	for (p = from; p < end; p++) {
+		if (p != from && p[-1] != ' ' && p[-1] != '\t')
+			continue;
+
+		if (end - p > klen && !strncmp(p, key, klen)) {
+			for (v = p + klen;
+			     v < end && *v != ' ' && *v != '\t' && *v != '\r' &&
+			     n < size - 1; v++)
+				value[n++] = *v;
+			value[n] = '\0';
+			return;
+		}
+	}
+}
+
+/*
+ * Whether "request", the comma separated requests of "uboot.fixup=", has
+ * "token" among them:
+ *   scmi         rk_board_fdt_fixup() of the SoC switches the CPU and GPU
+ *                clocks to SCMI
+ *   handover     the running display is handed over to the kernel
+ *                (rockchip_display_fixup())
+ *   nohandover   it is not
+ */
+static int fixup_requested(const char *request, const char *token)
+{
+	const char *p = request;
+	int len = strlen(token);
+
+	while (*p) {
+		const char *next = strchr(p, ',');
+
+		if ((next ? next - p : (int)strlen(p)) == len &&
+		    !memcmp(p, token, len))
+			return 1;
+		if (!next)
+			break;
+		p = next + 1;
+	}
+
+	return 0;
+}
+
+static int parse_extlinux_conf(const char *buf, char *path, int size,
+			       int *rotate, char *fixup, int fixup_size)
+{
+	const char *p, *end, *key, *key_end, *arg;
+	int n;
+
+	*path = '\0';
+	*rotate = 0;
+	*fixup = '\0';
+
+	/* One line at a time: [p, end), with CR LF endings too */
+	for (p = buf; *p; p = *end ? end + 1 : end) {
+		end = strchrnul(p, '\n');
+
+		key = p;
+		while (key < end && (*key == ' ' || *key == '\t'))
+			key++;
+		key_end = key;
+		while (key_end < end && *key_end != ' ' && *key_end != '\t' &&
+		       *key_end != '\r')
+			key_end++;
+		if (key_end == key)
+			continue;	/* blank line */
+
+		arg = key_end;
+		while (arg < end && (*arg == ' ' || *arg == '\t'))
+			arg++;
+
+		if (!*path && (extlinux_keyword(key, key_end, "fdt") ||
+			       extlinux_keyword(key, key_end, "devicetree"))) {
+			for (n = 0; arg < end && *arg != '\r' && *arg != ' ' &&
+				    *arg != '\t' && n < size - 1; arg++)
+				path[n++] = *arg;
+			path[n] = '\0';
+		} else if (extlinux_keyword(key, key_end, "append")) {
+			if (!*rotate)
+				*rotate = extlinux_logo_rotate(arg, end);
+			if (!*fixup)
+				extlinux_uboot_fixup(arg, end, fixup, fixup_size);
+		}
+
+		if (*path && *rotate && *fixup)
+			break;
+	}
+
+	if (!*path) {
+		*rotate = 0;
+		return -ENOENT;
+	}
+
+	return 0;
+}
+
+static int read_extlinux_conf(char *path, int size, int *rotate,
+			      char *fixup, int fixup_size)
+{
+	char *buf;
+	int len, ret;
+
+	buf = memalign(ARCH_DMA_MINALIGN, EXTLINUX_CONF_SIZE);
+	if (!buf)
+		return -ENOMEM;
+
+	len = distro_read_file(buf, EXTLINUX_CONF_PATH, EXTLINUX_CONF_SIZE - 1);
+	if (len < 0) {
+		ret = len;
+	} else {
+		buf[len] = '\0';
+		ret = parse_extlinux_conf(buf, path, size, rotate, fixup,
+					  fixup_size);
+	}
+
+	free(buf);
+
+	return ret;
+}
+
+static int rockchip_read_distro_dtb(void *fdt_addr)
+{
+	const char *path = CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH;
+	char extlinux_path[128];
+	char fixup[16];
+	int rotate = 0;
+	int ret;
+
+	if (!fdt_addr)
+		return -ENODEV;
+
+	/*
+	 * The running display is handed over to the kernel, which then
+	 * shows logo_kernel.bmp in place of the boot logo; "uboot.fixup=
+	 * nohandover" in extlinux.conf forbids it and the kernel brings the
+	 * panel up itself. ("uboot.fixup=handover" is still accepted and
+	 * says nothing new.)
+	 */
+	env_set("uboot_handover", "1");
+
+	/* An empty path -> the kernel DTB chosen by extlinux.conf (one DTB) */
+	if (!path[0]) {
+		if (read_extlinux_conf(extlinux_path, sizeof(extlinux_path),
+				       &rotate, fixup, sizeof(fixup))) {
+			printf("Failed to get FDT from extlinux.conf\n");
+			return -ENOENT;
+		}
+		path = extlinux_path;
+		if (fixup[0]) {
+			if (fixup_requested(fixup, "scmi"))
+				env_set("uboot_fixup", "scmi");
+			if (fixup_requested(fixup, "nohandover"))
+				env_set("uboot_handover", "0");
+			printf("uboot.fixup: %s\n", fixup);
+		}
+	}
+
+	ret = distro_read_file(fdt_addr, path, 0);
+	if (ret <= 0)
+		return ret ? ret : -EIO;
 
 	if (fdt_check_header(fdt_addr))
 		return -EBADF;
 
-	printf("DTB(Distro): %s\n", CONFIG_ROCKCHIP_EARLY_DISTRO_DTB_PATH);
+	/*
+	 * A kernel DTB is dtc's output and has no spare room, so properties
+	 * can't be added to it as it is: grow it in place. The FDT gets
+	 * totalsize + CONFIG_SYS_FDT_PAD reserved right after this, so that
+	 * pad is the most it can grow here.
+	 */
+	ret = fdt_open_into(fdt_addr, fdt_addr,
+			    fdt_totalsize(fdt_addr) + CONFIG_SYS_FDT_PAD);
+	if (ret) {
+		printf("Failed to resize dtb: %s\n", fdt_strerror(ret));
+		return ret;
+	}
+
+	distro_logo_rotate_fixup(fdt_addr, rotate);
+
+	printf("DTB(Distro): %s\n", path);
 
 	return 0;
+}
+
+/*
+ * Read a file from the distro partition, the one the kernel DTB came from.
+ * Some devices keep logo.bmp and the charge animation frames battery_*.bmp
+ * there as plain files instead of the resource image.
+ */
+int rockchip_read_distro_file(void *buf, const char *name, int len)
+{
+	return distro_read_file(buf, name, len);
+}
+
+/*
+ * uboot.log in the root of the boot partition: what U-Boot found, for a
+ * card reader or the running system (cat /boot/uboot.log). It is a file
+ * of DISTRO_LOG_SIZE bytes that is on the card already (boot/dArkOS/
+ * uboot.log of the image; on an older card: truncate -s 2048
+ * /boot/uboot.log). U-Boot only overwrites it where it is, with the
+ * code that reads files looking its clusters up: the FAT code that
+ * writes files lost the new directory entries it made on the device.
+ *
+ * The first line is the stamp of this boot: its number, the reason the
+ * PMIC was switched on and off last (RK817 0xf5 and 0xf6), the boot mode
+ * and how far the boot got. The stamps of the boots before follow at the
+ * end, so that a boot nobody saw (the charger plugged into the switched
+ * off device) can be told from one that never was. Between them: what
+ * the device tree says about charging, the charger as the PMIC saw it,
+ * and the two traces that the kernel command line carries as well.
+ */
+#define DISTRO_LOG_NAME		"uboot.log"
+#define DISTRO_LOG_SIZE		2048
+#define DISTRO_LOG_HIST		11
+
+/* what the fuel gauge and the charge code have for the log */
+__weak const char *rk817_charger_log(void)
+{
+	return "";
+}
+
+__weak const char *rk817_dc_det_log(void)
+{
+	return "";
+}
+
+__weak const char *charge_dt_props(void)
+{
+	return "";
+}
+
+/* 0: the file was not read yet, 1: there is one, -1: there is none to use */
+static int distro_log_state;
+static int distro_log_seq;
+static enum rockchip_log_end distro_log_end = ROCKCHIP_LOG_RUNNING;
+static int distro_log_on = -1, distro_log_off = -1;
+static char distro_log_hist[DISTRO_LOG_HIST][44];
+
+static const char *distro_log_hex(int value, char *text)
+{
+	if (value < 0)
+		return "--";
+	snprintf(text, 3, "%02x", value & 0xff);
+
+	return text;
+}
+
+/* why the PMIC was switched on, and why it was switched off before */
+static void distro_log_sources(void)
+{
+	struct udevice *pmic;
+	int value;
+
+	if (uclass_get_device(UCLASS_PMIC, 0, &pmic))
+		return;
+	if (!device_is_compatible(pmic, "rockchip,rk817") &&
+	    !device_is_compatible(pmic, "rockchip,rk809"))
+		return;
+
+	value = pmic_reg_read(pmic, RK817_ON_SOURCE);
+	if (value >= 0)
+		distro_log_on = value & 0xff;
+	value = pmic_reg_read(pmic, RK817_OFF_SOURCE);
+	if (value >= 0)
+		distro_log_off = value & 0xff;
+}
+
+static int distro_log_add(char *buf, int size, int len, const char *fmt, ...)
+{
+	va_list args;
+	int n;
+
+	va_start(args, fmt);
+	n = vsnprintf(buf + len, size - len, fmt, args);
+	va_end(args);
+	if (n < 0 || n >= size - len)
+		return -ENOSPC;
+
+	return len + n;
+}
+
+static int distro_log_compose(char *buf, int size)
+{
+	const char *charge = env_get("charge_trace");
+	char on[3], off[3];
+	int boot_mode = -1;
+	int i, len;
+
+	/* -ENOSPC ends the text as it is: the rest does not fit */
+#define ADD(...)							\
+	do {							\
+		len = distro_log_add(buf, size, len, __VA_ARGS__);	\
+		if (len < 0)					\
+			return len;				\
+	} while (0)
+
+#ifdef CONFIG_RKIMG_BOOTLOADER
+	boot_mode = rockchip_get_boot_mode();
+#endif
+	len = 0;
+	ADD("#%03d on=%s off=%s bm=%d e=%d", distro_log_seq,
+	    distro_log_hex(distro_log_on, on),
+	    distro_log_hex(distro_log_off, off), boot_mode, distro_log_end);
+	/*
+	 * The charger lost in the charge animation: what the PMIC, the DC pin
+	 * and the USB voltage read then. The stamps of the boots before stay
+	 * under "hist", so that a console that boots and switches off without
+	 * end leaves in every one of them what it saw when it switched off.
+	 */
+	{
+		int sys, dc, mv;
+
+		if (charge_display_charge_lost(&sys, &dc, &mv) > 0)
+			ADD(" sys%02x d%d u%d", sys, dc, mv);
+	}
+	ADD("\n");
+	ADD("dt: %s\n", charge_dt_props());
+	/* the DC detection of the board: where the device tree names it */
+	if (*rk817_dc_det_log())
+		ADD("dc-det: %s\n", rk817_dc_det_log());
+	ADD("chg: %s\n", rk817_charger_log());
+	ADD("charge: %s\n", charge ? : "");
+	ADD("disp: %s\n", rockchip_display_trace_str());
+	ADD("hist:\n");
+	for (i = 0; i < DISTRO_LOG_HIST; i++)
+		if (distro_log_hist[i][0])
+			ADD("%s\n", distro_log_hist[i]);
+#undef ADD
+
+	return len;
+}
+
+static void distro_log_read(void)
+{
+	char *old, *line, *next;
+	int i, max = 0, num = 0;
+
+	distro_log_state = -1;
+	old = malloc(DISTRO_LOG_SIZE);
+	if (!old)
+		return;
+	if (rockchip_read_distro_file(old, DISTRO_LOG_NAME,
+				      DISTRO_LOG_SIZE) != DISTRO_LOG_SIZE)
+		goto out;
+
+	old[DISTRO_LOG_SIZE - 1] = '\0';
+
+	/*
+	 * Only a file that U-Boot wrote before (its first line is the
+	 * stamp of a boot) or a placeholder (nothing but blanks) is
+	 * taken for the log; any other file of this name is left alone.
+	 */
+	if (!(old[0] == '#' && isdigit(old[1]))) {
+		for (next = old; *next; next++)
+			if (!isspace(*next))
+				goto out;
+	}
+
+	/* the stamps of the boots before, the latest first */
+	for (line = old; line && *line; line = next) {
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		/* a stamp: '#' and its number, and nothing longer than a line */
+		if (line[0] != '#' || !isdigit(line[1]) ||
+		    strlen(line) >= sizeof(distro_log_hist[0]))
+			continue;
+		i = simple_strtoul(line + 1, NULL, 10);
+		if (i > max)
+			max = i;
+		if (num < DISTRO_LOG_HIST)
+			strcpy(distro_log_hist[num++], line);
+	}
+	distro_log_seq = max + 1;
+	distro_log_state = 1;
+out:
+	free(old);
+}
+
+int rockchip_write_distro_log(enum rockchip_log_end end)
+{
+	char *buf, *back;
+	ulong start;
+	int len, ret;
+
+	start = get_timer(0);
+	if (!distro_log_state) {
+		distro_log_sources();
+		distro_log_read();
+	}
+	if (distro_log_state < 0)
+		return -ENOENT;
+
+	distro_log_end = end;
+	buf = memalign(ARCH_DMA_MINALIGN, DISTRO_LOG_SIZE);
+	if (!buf)
+		return -ENOMEM;
+
+	len = distro_log_compose(buf, DISTRO_LOG_SIZE - 1);
+	if (len < 0) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	memset(buf + len, '\n', DISTRO_LOG_SIZE - len - 1);
+	buf[DISTRO_LOG_SIZE - 1] = '\0';
+
+	if (fs_set_blk_dev(distro_devtype, distro_part, FS_TYPE_FAT)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = fat_overwrite_file("/" DISTRO_LOG_NAME, buf, DISTRO_LOG_SIZE);
+
+	/*
+	 * The write is not trusted on its word alone: the file is read
+	 * back and compared, so that the trace says what the partition
+	 * holds.
+	 */
+	if (!ret) {
+		back = malloc(DISTRO_LOG_SIZE);
+		if (!back) {
+			ret = -ENOMEM;
+		} else {
+			if (rockchip_read_distro_file(back, DISTRO_LOG_NAME,
+						      DISTRO_LOG_SIZE) !=
+			    DISTRO_LOG_SIZE ||
+			    memcmp(back, buf, DISTRO_LOG_SIZE))
+				ret = -EIO;
+			free(back);
+		}
+	}
+out:
+	free(buf);
+	rockchip_display_trace("log", ret);
+	/* and how long it took: it is written before the charge logo */
+	rockchip_display_trace("log-ms", (int)get_timer(start));
+
+	return ret;
 }
 #endif
 

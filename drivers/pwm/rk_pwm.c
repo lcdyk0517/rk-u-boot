@@ -16,6 +16,9 @@
 #include <asm/io.h>
 #include <asm/arch/pwm.h>
 #include <power/regulator.h>
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+#include <video_rockchip.h>
+#endif
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -251,6 +254,34 @@ static int rk_pwm_set_enable_v1(struct udevice *dev, uint channel, bool enable)
 
 	if (enable)
 		pinctrl_select_state(dev, "active");
+
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+	if (enable) {
+		/*
+		 * For the trace of the display: the registers of the PWM and
+		 * the function its pin is muxed to (0 is GPIO), so that a
+		 * backlight that stays dark can be told apart from a panel
+		 * that shows nothing.
+		 */
+		struct ofnode_phandle_args args;
+		struct udevice *pctl;
+		u32 cells[2];
+		int mux = -1;
+
+		if (!dev_read_phandle_with_args(dev, "pinctrl-0", NULL, 0, 0,
+						&args) &&
+		    !ofnode_read_u32_array(args.node, "rockchip,pins", cells,
+					   2) &&
+		    !uclass_get_device(UCLASS_PINCTRL, 0, &pctl))
+			mux = pinctrl_get_gpio_mux(pctl, cells[0], cells[1]);
+
+		rockchip_display_tracef("pwm", "%x.%x.%x",
+					readl(priv->base + regs->ctrl),
+					readl(priv->base + regs->period),
+					readl(priv->base + regs->duty));
+		rockchip_display_trace("mux", mux);
+	}
+#endif
 
 	return 0;
 }

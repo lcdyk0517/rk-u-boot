@@ -57,6 +57,7 @@ struct charge_animation_priv {
 #ifdef CONFIG_LED
 	struct udevice *led_charging;
 	struct udevice *led_full;
+	int led_soc;
 #endif
 	const struct charge_image *image;
 	int image_num;
@@ -189,6 +190,32 @@ static void pmics_resume(void)
 	pmics_ops(false);
 }
 #endif
+/* For the log file (uboot.log): what the device tree says about charging */
+static char charge_dt_props_log[256];
+
+const char *charge_dt_props(void)
+{
+	return charge_dt_props_log;
+}
+
+static void charge_dt_props_read(const struct charge_animation_pdata *pdata)
+{
+	snprintf(charge_dt_props_log, sizeof(charge_dt_props_log),
+		 "uboot-charge-on=%d android-charge-on=%d exit-auto=%d "
+		 "exit-soc=%d exit-mv=%d screen-on-mv=%d low-power-mv=%d "
+		 "screen-off-at-start=%d system-suspend=%d "
+		 "auto-off-screen=%ds auto-wakeup=%ds wake-invert=%d "
+		 "charged-led-min-soc=%d leds-off-at-full=%d",
+		 pdata->uboot_charge, pdata->android_charge,
+		 pdata->auto_exit_charge, pdata->exit_charge_level,
+		 pdata->exit_charge_voltage, pdata->screen_on_voltage,
+		 pdata->low_power_voltage, pdata->screen_off_at_start,
+		 pdata->system_suspend, pdata->auto_off_screen_interval,
+		 pdata->auto_wakeup_interval,
+		 pdata->auto_wakeup_screen_invert,
+		 pdata->charged_led_min_soc, pdata->charge_leds_off_at_full);
+}
+
 static int charge_animation_ofdata_to_platdata(struct udevice *dev)
 {
 	struct charge_animation_pdata *pdata = dev_get_platdata(dev);
@@ -211,6 +238,15 @@ static int charge_animation_ofdata_to_platdata(struct udevice *dev)
 
 	pdata->screen_on_voltage =
 		dev_read_u32_default(dev, "rockchip,screen-on-voltage", 0);
+	pdata->charged_led_min_soc =
+		dev_read_u32_default(dev, "rockchip,charged-led-min-soc", 100);
+	if (pdata->charged_led_min_soc < 1 ||
+	    pdata->charged_led_min_soc > 100)
+		return -EINVAL;
+	pdata->charge_leds_off_at_full =
+		dev_read_bool(dev, "rockchip,charge-leds-off-at-full");
+	pdata->screen_off_at_start =
+		dev_read_bool(dev, "rockchip,screen-off-at-start");
 	pdata->system_suspend =
 		dev_read_u32_default(dev, "rockchip,system-suspend", 0);
 
@@ -251,6 +287,7 @@ static int check_key_press(struct udevice *dev)
 
 #ifdef CONFIG_DM_RTC
 	if (priv->rtc && rtc_alarm_trigger(priv->rtc)) {
+		charge_display_trace("rtc-alarm", 1);
 		printf("rtc alarm trigger...\n");
 		return KEY_PRESS_LONG_DOWN;
 	}
@@ -420,38 +457,55 @@ static void charge_show_bmp(const char *name) {}
 static void charge_show_logo(void) {}
 #endif
 
+/* the fuel gauge of rk817: the type of the charger is detected from here */
+__weak void rk817_charger_type_wanted(struct udevice *fg) {}
+
 #ifdef CONFIG_LED
 static int leds_update(struct udevice *dev, int soc)
 {
+	struct charge_animation_pdata *pdata = dev_get_platdata(dev);
 	struct charge_animation_priv *priv = dev_get_priv(dev);
-	static int old_soc = -1;
-	int ret, ledst;
+	struct udevice *leds[] = { priv->led_charging, priv->led_full };
+	bool on[2];
+	int i, ret;
 
-	if (old_soc == soc)
+	if (soc < 0 || soc > 100)
+		return -EINVAL;
+	if (priv->led_soc == soc)
 		return 0;
 
-	old_soc = soc;
-	if (priv->led_charging) {
-		ledst = (soc < 100) ? LEDST_ON : LEDST_OFF;
-		ret = led_set_state(priv->led_charging, ledst);
-		if (ret) {
-			printf("set charging led %s failed, ret=%d\n",
-			       (ledst == LEDST_ON) ? "ON" : "OFF", ret);
-			return ret;
-		}
-	}
+	on[0] = soc < pdata->charged_led_min_soc;
+	on[1] = soc >= pdata->charged_led_min_soc;
+	if (pdata->charge_leds_off_at_full && soc == 100)
+		on[0] = on[1] = false;
 
-	if (priv->led_full) {
-		ledst = (soc == 100) ? LEDST_ON : LEDST_OFF;
-		ret = led_set_state(priv->led_full, ledst);
-		if (ret) {
-			printf("set charging full led %s failed, ret=%d\n",
-			       ledst == LEDST_ON ? "ON" : "OFF", ret);
+	/* Turn off the previous colour before enabling the next one. */
+	for (i = 0; i < ARRAY_SIZE(leds); i++) {
+		if (!leds[i] || on[i])
+			continue;
+		ret = led_set_state(leds[i], LEDST_OFF);
+		if (ret)
 			return ret;
-		}
 	}
+	for (i = 0; i < ARRAY_SIZE(leds); i++) {
+		if (!leds[i] || !on[i])
+			continue;
+		ret = led_set_state(leds[i], LEDST_ON);
+		if (ret)
+			return ret;
+	}
+	priv->led_soc = soc;
 
 	return 0;
+}
+
+static int charge_get_led(struct udevice *dev, const char *property,
+			  const char *label, struct udevice **led)
+{
+	if (dev_read_prop(dev, property, NULL))
+		return uclass_get_device_by_phandle(UCLASS_LED, dev, property, led);
+
+	return led_get_by_label(label, led);
 }
 #else
 static int leds_update(struct udevice *dev, int soc) { return 0; }
@@ -484,6 +538,10 @@ static int sys_shutdown(struct udevice *dev)
 	fuel_gauge_get_voltage(fg);
 	fuel_gauge_update_get_soc(fg);
 
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/* uboot.log says that this boot ended here, on purpose */
+	rockchip_write_distro_log(ROCKCHIP_LOG_SHUTDOWN);
+#endif
 	flushc();
 	mdelay(50);
 	pmic_shutdown(pmic);
@@ -576,6 +634,7 @@ static int charge_animation_show(struct udevice *dev)
 	bool ever_lowpower_screen_off = false;
 	bool screen_on = true;
 	ulong show_start = 0, charge_start = 0, debug_start = 0;
+	ulong frame_ms = 0, soc_ms = 0;
 	ulong delta;
 	ulong ms = 0, sec = 0;
 	int start_idx = 0, show_idx = -1, old_show_idx = IMAGE_RECALC_IDX;
@@ -584,6 +643,8 @@ static int charge_animation_show(struct udevice *dev)
 	int boot_mode;
 	int first_poll_fg = 1;
 	bool lp_shutdown = false;
+	int toggles = 0, min_voltage = 0;
+	int lost = 0;
 
 /*
  * Check sequence:
@@ -596,20 +657,30 @@ static int charge_animation_show(struct udevice *dev)
  * 6. Enter charge !
  *
  */
-	if (!fuel_gauge_bat_is_exist(fg)) {
+	/* For the trace: how far into the boot the charging was entered */
+	charge_display_trace("enter-ms", get_timer(0));
+
+	ret = fuel_gauge_bat_is_exist(fg);
+	charge_display_trace("battery", ret);
+	if (!ret) {
 		printf("Exit charge: battery is not exist\n");
 		return 0;
 	}
 
 	/* Extrem low power charge */
 	ret = charge_extrem_low_power(dev);
+	charge_display_trace("lowpower", ret);
 	if (ret < 0) {
 		printf("extrem low power charge failed, ret=%d\n", ret);
 		return ret;
 	}
 
-	/* If there is preboot command, exit */
-	if (preboot && !strstr(preboot, "dvfs")) {
+	/*
+	 * If there is preboot command, exit. Without CONFIG_DM_DVFS the
+	 * default environment holds "preboot" empty, which is no command.
+	 */
+	if (preboot && *preboot && !strstr(preboot, "dvfs")) {
+		charge_display_trace("preboot", 1);
 		printf("Exit charge: due to preboot cmd '%s'\n", preboot);
 		return 0;
 	}
@@ -617,14 +688,27 @@ static int charge_animation_show(struct udevice *dev)
 	/* Not valid charge mode, exit */
 #ifdef CONFIG_RKIMG_BOOTLOADER
 	boot_mode = rockchip_get_boot_mode();
+	charge_display_trace("mode", boot_mode);
 	if ((boot_mode != BOOT_MODE_CHARGING) &&
 	    (boot_mode != BOOT_MODE_UNDEFINE)) {
-		printf("Exit charge: due to boot mode\n");
+		printf("Exit charge: due to boot mode (%d)\n", boot_mode);
+		/*
+		 * A reboot with the charger on goes on to the OS instead of
+		 * the charge animation; show the charge LED until the kernel
+		 * takes it over.
+		 */
+		if (fg_charger_get_chrg_online(dev) > 0) {
+			soc = fuel_gauge_update_get_soc(fg);
+			charge_display_trace("boot-soc", soc);
+			if (soc >= 0 && soc <= 100)
+				leds_update(dev, soc);
+		}
 		return 0;
 	}
 #endif
 	/* No charger online + low power? shutdown */
 	charging = fg_charger_get_chrg_online(dev);
+	charge_display_trace("online", charging);
 	if (charging <= 0 && pdata->auto_exit_charge) {
 		soc = fuel_gauge_update_get_soc(fg);
 		voltage = fuel_gauge_get_voltage(fg);
@@ -666,6 +750,7 @@ static int charge_animation_show(struct udevice *dev)
 	}
 
 	voltage = fuel_gauge_get_voltage(fg);
+	charge_display_trace("voltage", voltage);
 	if (voltage < 0) {
 		printf("get voltage failed: %d\n", voltage);
 		return -EINVAL;
@@ -675,6 +760,10 @@ static int charge_animation_show(struct udevice *dev)
 	if (voltage <= pdata->screen_on_voltage + 50) {
 		screen_on = false;
 		ever_lowpower_screen_off = true;
+		charge_show_bmp(NULL);
+	}
+	if (pdata->screen_off_at_start) {
+		screen_on = false;
 		charge_show_bmp(NULL);
 	}
 
@@ -693,6 +782,26 @@ static int charge_animation_show(struct udevice *dev)
 
 	charge_start = get_timer(0);
 	delta = get_timer(0);
+	charge_display_trace("entered", 1);
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/*
+	 * This session usually ends in a shutdown, and nothing of ours runs
+	 * after that: put what it found into uboot.log on the boot partition
+	 * before the first frame.
+	 */
+	rockchip_write_distro_log(ROCKCHIP_LOG_CHARGING);
+#endif
+
+	/*
+	 * The boards that do not power on by themselves with the charger
+	 * start here while the power key of the power on is still down:
+	 * its press is pending and would turn the screen off right away,
+	 * so that the animation seems to start dark and only short presses
+	 * bring it back. Take the press of the power on; a long press stays
+	 * pending and boots as before.
+	 */
+	if (check_key_press(dev) == KEY_PRESS_DOWN)
+		printf("power key: the press that switched the board on\n");
 
 	/* Charging ! */
 	while (1) {
@@ -718,6 +827,21 @@ static int charge_animation_show(struct udevice *dev)
 		/* Step1: Is charging now ? */
 		charging = fg_charger_get_chrg_online(dev);
 		if (charging <= 0) {
+			/*
+			 * A single poll without the charger is not enough:
+			 * a GPIO or an ADC read can fail on its own, and
+			 * then the device would switch off with the charger
+			 * still on the line. Power off only after the
+			 * charger has stayed gone for three polls.
+			 */
+			charge_display_trace("lost", ++lost);
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+			rockchip_write_distro_log(ROCKCHIP_LOG_CHARGING);
+#endif
+			if (lost < 3) {
+				local_irq_enable();
+				continue;
+			}
 			printf("Not charging, online=%d. Shutdown...\n",
 			       charging);
 #ifdef CONFIG_ROCKCHIP_EBOOK_DISPLAY
@@ -739,10 +863,17 @@ static int charge_animation_show(struct udevice *dev)
 			continue;
 		}
 
+		lost = 0;
+
 		debug("step2 (%d)... show_idx=%d\n", screen_on, show_idx);
 
 		/* Step2: get soc and voltage */
 		soc = fuel_gauge_update_get_soc(fg);
+		/* For the trace: when the gauge was asked for the first time */
+		if (!soc_ms) {
+			soc_ms = get_timer(0);
+			charge_display_trace("soc-ms", soc_ms);
+		}
 		if (soc < 0 || soc > 100) {
 			printf("get soc failed: %d\n", soc);
 			continue;
@@ -760,6 +891,12 @@ static int charge_animation_show(struct udevice *dev)
 			continue;
 		}
 
+		/* for the trace: the lowest battery voltage of the session */
+		if (!min_voltage || voltage < min_voltage) {
+			min_voltage = voltage;
+			charge_display_trace("minv", voltage);
+		}
+
 		first_poll_fg = 0;
 		local_irq_enable();
 
@@ -767,12 +904,14 @@ static int charge_animation_show(struct udevice *dev)
 			/* Is able to boot now ? */
 			if (pdata->exit_charge_level &&
 			    soc >= pdata->exit_charge_level) {
+				charge_display_trace("auto-soc", soc);
 				printf("soc(%d%%) exit charge animation...\n",
 				       soc);
 				break;
 			}
 			if (pdata->exit_charge_voltage &&
 			    voltage >= pdata->exit_charge_voltage) {
+				charge_display_trace("auto-voltage", voltage);
 				printf("vol(%d) exit charge animation...\n",
 				       voltage);
 				break;
@@ -905,6 +1044,13 @@ show_images:
 				old_show_idx = show_idx;
 				debug("SHOW: %s\n", image[show_idx].name);
 				charge_show_bmp(image[show_idx].name);
+				/* For the trace: when the first image was shown */
+				if (!frame_ms) {
+					frame_ms = get_timer(0);
+					charge_display_trace("frame-ms",
+							     frame_ms);
+					rk817_charger_type_wanted(fg);
+				}
 			}
 			/* Re-calculate timeout to off screen */
 			if (priv->auto_screen_off_timeout == 0)
@@ -966,12 +1112,18 @@ show_images:
 				charge_show_bmp(NULL); /* Turn off screen */
 				screen_on = false;
 				priv->suspend_delay_timeout = get_timer(0);
-			} else {
-				screen_on = true;
-			}
+				} else {
+					screen_on = true;
+				}
 
-			printf("screen %s\n", screen_on ? "on" : "off");
-		} else if (key_state == KEY_PRESS_LONG_DOWN) {
+				printf("screen %s\n", screen_on ? "on" : "off");
+				/* for the trace: how often the screen was toggled */
+				charge_display_trace("toggles", ++toggles);
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+				rockchip_write_distro_log(ROCKCHIP_LOG_CHARGING);
+#endif
+			} else if (key_state == KEY_PRESS_LONG_DOWN) {
+			charge_display_trace("power-key", key_state);
 			/* Set screen_on=true anyway when key long pressed */
 			if (!screen_on)
 				screen_on = true;
@@ -1007,6 +1159,7 @@ show_images:
 
 		/* Step5: Exit by ctrl+c */
 		if (ctrlc()) {
+			charge_display_trace("ctrlc", 1);
 			if (voltage >= pdata->screen_on_voltage)
 				charge_show_logo();
 			printf("Exit charge, due to ctrl+c\n");
@@ -1084,6 +1237,7 @@ static int charge_animation_probe(struct udevice *dev)
 
 	/* Get PMIC: used for power off system  */
 	ret = uclass_get_device(UCLASS_PMIC, 0, &priv->pmic);
+	charge_display_trace("pmic", ret);
 	if (ret) {
 		if (ret == -ENODEV)
 			printf("Can't find PMIC\n");
@@ -1094,6 +1248,7 @@ static int charge_animation_probe(struct udevice *dev)
 
 	/* Get fuel gauge and charger(If need) */
 	ret = fg_charger_get_device(&priv->fg, &priv->charger);
+	charge_display_trace("gauge", ret);
 	if (ret) {
 		if (ret == -ENODEV)
 			debug("Can't find FG\n");
@@ -1112,13 +1267,16 @@ static int charge_animation_probe(struct udevice *dev)
 	}
 
 	/* Get PWRKEY: used for wakeup and turn off/on LCD */
-	if (!key_exist(KEY_POWER)) {
+	ret = key_exist(KEY_POWER);
+	charge_display_trace("key", ret);
+	if (!ret) {
 		debug("Can't find power key\n");
 		return -EINVAL;
 	}
 
 	/* Initialize charge current */
 	soc = fuel_gauge_update_get_soc(priv->fg);
+	charge_display_trace("soc", soc);
 	if (soc < 0 || soc > 100) {
 		debug("get soc failed: %d\n", soc);
 		return -EINVAL;
@@ -1126,13 +1284,24 @@ static int charge_animation_probe(struct udevice *dev)
 
 	/* Get leds */
 #ifdef CONFIG_LED
-	ret = led_get_by_label(LED_CHARGING_NAME, &priv->led_charging);
+	priv->led_soc = -1;
+	ret = charge_get_led(dev, "rockchip,charging-led", LED_CHARGING_NAME,
+			     &priv->led_charging);
+	charge_display_trace("led-low", ret);
+	if (ret && dev_read_prop(dev, "rockchip,charging-led", NULL))
+		return ret;
 	if (!ret)
 		printf("Found Charging LED\n");
-	ret = led_get_by_label(LED_CHARGING_FULL_NAME, &priv->led_full);
+	ret = charge_get_led(dev, "rockchip,charged-led", LED_CHARGING_FULL_NAME,
+			     &priv->led_full);
+	charge_display_trace("led-high", ret);
+	if (ret && dev_read_prop(dev, "rockchip,charged-led", NULL))
+		return ret;
 	if (!ret)
 		printf("Found Charging-Full LED\n");
 #endif
+
+	charge_dt_props_read(dev_get_platdata(dev));
 
 	/* Get charge images */
 	priv->image = image;

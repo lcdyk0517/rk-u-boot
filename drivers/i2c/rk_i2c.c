@@ -761,6 +761,36 @@ static int rockchip_i2c_clk_init(struct udevice *dev)
 #endif
 
 #if CONFIG_IS_ENABLED(DM_GPIO)
+/*
+ * The GPIO bank "bank" of the pins of a bus: the "gpio<n>@..." child of
+ * the pin controller that configures the pins. It is looked up by node:
+ * a bank that is bound on demand (the kernel DTB is the control FDT here)
+ * gets the lowest free sequence number, not the number of the bank.
+ */
+static struct udevice *rk_i2c_gpio_bank(struct udevice *pinctrl, u32 bank)
+{
+	char name[8];
+	ofnode node;
+	int len;
+
+	snprintf(name, sizeof(name), "gpio%u@", bank);
+	len = strlen(name);
+	for (node = dev_read_first_subnode(pinctrl); ofnode_valid(node);
+	     node = ofnode_next_subnode(node)) {
+		struct udevice *dev;
+
+		if (strncmp(ofnode_get_name(node), name, len))
+			continue;
+
+		if (uclass_get_device_by_ofnode(UCLASS_GPIO, node, &dev))
+			break;
+
+		return dev;
+	}
+
+	return NULL;
+}
+
 static int rk_i2c_parse_pinctrl_and_request_gpio(struct udevice *dev,
 						 struct rk_i2c *i2c)
 {
@@ -797,10 +827,13 @@ static int rk_i2c_parse_pinctrl_and_request_gpio(struct udevice *dev,
 		data = (i == 0) ? &i2c->recovery_info.scl : &i2c->recovery_info.sda;
 		desc = &data->desc;
 
-		ret = uclass_get_device_by_seq(UCLASS_GPIO, bank, &gpio_dev);
-		if (ret) {
-			printf("GPIO bank %u not found\n", bank);
-			return ret;
+		gpio_dev = rk_i2c_gpio_bank(i2c->recovery_info.pinctrl_dev, bank);
+		if (!gpio_dev) {
+			ret = uclass_get_device_by_seq(UCLASS_GPIO, bank, &gpio_dev);
+			if (ret) {
+				printf("GPIO bank %u not found\n", bank);
+				return ret;
+			}
 		}
 
 		data->bank = bank;

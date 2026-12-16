@@ -74,6 +74,23 @@ void board_run_recovery_wipe_data(void);
 void setup_download_mode(void);
 int get_bcb_recovery_msg(void);
 int rockchip_read_dtb_file(void *fdt_addr);
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+int rockchip_read_distro_file(void *buf, const char *name, int len);
+#endif
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+/* how far a boot got, for the stamp it leaves in uboot.log */
+enum rockchip_log_end {
+	ROCKCHIP_LOG_RUNNING,	/* U-Boot is still at it */
+	ROCKCHIP_LOG_CHARGING,	/* the charge animation was entered */
+	ROCKCHIP_LOG_KERNEL,	/* the kernel is being started */
+	ROCKCHIP_LOG_SHUTDOWN,	/* U-Boot switches the device off */
+};
+
+int rockchip_write_distro_log(enum rockchip_log_end end);
+#endif
+#ifdef CONFIG_ROCKCHIP_DMC_FSP
+void rockchip_dmc_fsp_add_bootargs(void);
+#endif
 int rockchip_ram_read_dtb_file(void *img, void *fdt_addr);
 int init_kernel_dtb(void);
 int fit_write_trusty_rollback_index(u32 trusty_index);

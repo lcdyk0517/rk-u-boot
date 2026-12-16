@@ -11,6 +11,9 @@
 #include <pwm.h>
 #include <asm/gpio.h>
 #include <power/regulator.h>
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+#include <video_rockchip.h>
+#endif
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -43,6 +46,13 @@ static int pwm_backlight_enable(struct udevice *dev)
 			      __func__, dev->name);
 			return ret;
 		}
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+		/*
+		 * For the trace of the display: the rail of the backlight as
+		 * the regulator reads it back once it is switched on (1: on).
+		 */
+		rockchip_display_trace("rail", regulator_get_enable(priv->reg));
+#endif
 		mdelay(120);
 	}
 

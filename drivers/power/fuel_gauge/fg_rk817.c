@@ -9,7 +9,9 @@
 #include <malloc.h>
 #include <fdtdec.h>
 #include <asm/gpio.h>
+#include <linux/ctype.h>
 #include <common.h>
+#include <dt-bindings/gpio/gpio.h>
 #include <power/pmic.h>
 #include <dm/uclass-internal.h>
 #include <power/charge_display.h>
@@ -17,6 +19,9 @@
 #include <power/fuel_gauge.h>
 #include <power/rk8xx_pmic.h>
 #include <linux/usb/phy-rockchip-usb2.h>
+#ifdef CONFIG_RKIMG_BOOTLOADER
+#include <boot_rkimg.h>
+#endif
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -141,10 +146,30 @@ static int dbg_enable;
 
 #define PMIC_CHRG_OUT		0x00E4
 #define USB_CTRL_REG		0x00E5
+#define PMIC_CHRG_IN		0x00E5
 #define PMIC_CHRG_TERM		0x00E6
 #define BAT_LTS_TS		0x00E9
 #define PMIC_SYS_STS		0x00f0
 #define PLUG_IN_STS		BIT(6)
+
+/*
+ * POWER_EN3 (data sheet 0xb4): the boost converter and the switch that
+ * puts its 5V on the USB line, each with a write mask that has to be set
+ * to change it; POWER_SLP_EN3 (0xb7) the same for the sleep state.
+ */
+#define RK817_POWER_EN3		0x00b4
+#define RK817_BOOST_EN		BIT(1)
+#define RK817_BOOST_EN_MASK	BIT(5)
+#define RK817_OTG_EN		BIT(2)
+#define RK817_OTG_EN_MASK	BIT(6)
+#define RK817_POWER_SLP_EN3	0x00b7
+/* ON_SOURCE: the charger switched the PMIC on (data sheet Rev 2.1) */
+#define RK817_ON_PLUGIN		BIT(6)
+/*
+ * How long the plug-in bit of the PMIC may take to come in a boot the
+ * charger switched on; rockchip,charger-detect-timeout-ms replaces it.
+ */
+#define CHARGER_DETECT_TIMEOUT_MS	3000
 
 #define CHRG_TERM_DSOC		90
 #define CHRG_TERM_K		650
@@ -307,6 +332,33 @@ struct rk817_battery_device {
 	int				temperature;
 	u32				*ntc_from;
 	int				stop_smooth;
+	/* the node with "dc_det_gpio", or an invalid node when there is none */
+	ofnode				dc_det_node;
+	/* the charger switched the PMIC on: only this boot waits for the bit */
+	bool				plug_in_wake;
+	/* the first query of the charger is over */
+	bool				power_checked;
+	/* what the previous query said */
+	bool				was_online;
+	/* rockchip,charger-detect-source = "pmic": the DC pin does not count */
+	bool				ignore_dc;
+	/* when the PMIC was set up for the charger, and whether it was asked
+	 * again a second later
+	 */
+	ulong				init_time;
+	bool				settled;
+	/* the marks 150 ms and 1 s after the init are in the log */
+	bool				marked_150;
+	int				charger_detect_timeout_ms;
+	/* what the D+/D- detection of the USB PHY said about the charger that
+	 * is on, and whether it said anything about this one
+	 */
+	bool				usb_type_valid;
+	u32				usb_type;
+	/* the type is not detected before the charge animation showed its
+	 * first frame: a detection blocks for 180 to 680 ms
+	 */
+	bool				defer_chg_type;
 };
 
 static u32 interpolate(int value, u32 *table, int size)
@@ -1222,19 +1274,316 @@ static int rk817_bat_dwc_otg_check_dpdm(struct rk817_battery_device *battery)
 	}
 }
 
+/*
+ * The level of "dc_det_gpio" of the board, 1 when the charger is on the
+ * line as the flag of the device tree sees it; -1 when the board has no
+ * such GPIO, or it is no input. The pin is only read: it is not requested,
+ * so a board whose device tree names a pin that has another use keeps it.
+ */
+static int rk817_dc_det_level(struct rk817_battery_device *battery)
+{
+	const struct dm_gpio_ops *ops;
+	struct ofnode_phandle_args args;
+	struct udevice *gpio = NULL;
+	int func, val;
+
+	if (!ofnode_valid(battery->dc_det_node))
+		return -1;
+
+	if (ofnode_parse_phandle_with_args(battery->dc_det_node, "dc_det_gpio",
+					   "#gpio-cells", 0, 0, &args) ||
+	    args.args_count < 2 ||
+	    uclass_get_device_by_ofnode(UCLASS_GPIO, args.node, &gpio))
+		return -1;
+
+	/* what is muxed to something else, or driven out, detects nothing */
+	ops = gpio_get_ops(gpio);
+	if (!ops->get_function)
+		return -1;
+	func = ops->get_function(gpio, args.args[0]);
+	if (func != GPIOF_INPUT)
+		return -1;
+
+	val = ops->get_value(gpio, args.args[0]);
+	if (val < 0)
+		return -1;
+
+	return args.args[1] & GPIO_ACTIVE_LOW ? !val : val;
+}
+
+/*
+ * Whether a charger is on the board: the plug-in bit of the PMIC, or the
+ * DC detection of the board. Both are checked on every query, so
+ * unplugging is seen on either of them going. Some boards never set the
+ * bit (the r46h keeps it 0 with the charger on: sys-sts:0 in the trace),
+ * and the voltage on the line cannot be the witness there: with the 5V
+ * output of the PMIC switched off the r46h measures 2102 mV on the line
+ * with the adapter on (the 4728 mV before were the PMIC's own output),
+ * so it is only traced. The DC detection is what the charger of the
+ * kernel uses on these boards as well (rk817_charge_get_dc_state()).
+ * "rockchip,charger-detect-source = "pmic"" on the battery node ignores
+ * the pin, for a board whose pin reads wrong.
+ */
+static bool rk817_bat_power_is_online(struct rk817_battery_device *battery)
+{
+	int status;
+
+	status = rk817_bat_read(battery, PMIC_SYS_STS);
+	if (status >= 0 && (status & PLUG_IN_STS))
+		return true;
+
+	return !battery->ignore_dc && rk817_dc_det_level(battery) == 1;
+}
+
+/*
+ * For the log file (uboot.log): the DC detection of the board. Which node
+ * of the device tree names "dc_det_gpio", which pin that is, and what the
+ * pin read when the charger was asked for the first time; so that it is
+ * in the file where U-Boot takes the charger from.
+ */
+static char rk817_dc_det_desc[80];
+
+const char *rk817_dc_det_log(void)
+{
+	return rk817_dc_det_desc;
+}
+
+static void rk817_dc_det_log_init(struct rk817_battery_device *battery)
+{
+	struct ofnode_phandle_args args;
+	struct udevice *gpio = NULL;
+	char bank[16], *at;
+	const char *name = "";
+	int offset = -1, flags = 0, level;
+
+	if (battery->ignore_dc) {
+		snprintf(rk817_dc_det_desc, sizeof(rk817_dc_det_desc),
+			 "ignored: rockchip,charger-detect-source = pmic");
+		return;
+	}
+
+	if (ofnode_valid(battery->dc_det_node)) {
+		name = ofnode_get_name(battery->dc_det_node);
+		if (!ofnode_parse_phandle_with_args(battery->dc_det_node,
+						    "dc_det_gpio",
+						    "#gpio-cells", 0, 0,
+						    &args) &&
+		    args.args_count >= 2) {
+			offset = args.args[0];
+			flags = args.args[1];
+		}
+	}
+
+	if (offset < 0) {
+		snprintf(rk817_dc_det_desc, sizeof(rk817_dc_det_desc),
+			 "none: no usable dc_det_gpio, the PMIC plug-in bit alone decides");
+		return;
+	}
+
+	/* the pin as the device trees name it: GPIO0_B3 */
+	bank[0] = '\0';
+	if (!uclass_get_device_by_ofnode(UCLASS_GPIO, args.node, &gpio) && gpio) {
+		strlcpy(bank, gpio->name, sizeof(bank));
+		at = strchr(bank, '@');
+		if (at)
+			*at = '\0';
+		for (at = bank; *at; at++)
+			*at = toupper(*at);
+	}
+
+	level = rk817_dc_det_level(battery);
+	snprintf(rk817_dc_det_desc, sizeof(rk817_dc_det_desc),
+		 "%s node, %s_%c%d, active-%s, level %d", name, bank,
+		 'A' + offset / 8, offset % 8,
+		 flags & GPIO_ACTIVE_LOW ? "low" : "high", level);
+}
+
+/*
+ * For the log file (uboot.log): the charger as the PMIC saw it, step by
+ * step. Each step: SYS_STS, CHRG_STS, the USB voltage, the DC detection
+ * and POWER_EN3.
+ */
+static char rk817_chg_log[320];
+
+const char *rk817_charger_log(void)
+{
+	return rk817_chg_log;
+}
+
+static void rk817_chg_log_mark(struct rk817_battery_device *battery,
+			       const char *step)
+{
+	char line[72];
+
+	/*
+	 * The charger registers come along: PMIC_CHRG_OUT (0xe4),
+	 * PMIC_CHRG_IN (0xe5) and PMIC_CHRG_TERM (0xe6; bit 6 is the
+	 * charger on), so that the PMIC can be compared with what the
+	 * kernel left in it (the regmap of 0-0020 in Linux).
+	 */
+	snprintf(line, sizeof(line), "%s:sys%02x cs%02x u%d d%d p3_%02x c%02x%02x%02x | ",
+		 step,
+		 rk817_bat_read(battery, PMIC_SYS_STS) & 0xff,
+		 rk817_bat_read(battery, PMIC_CHRG_STS) & 0xff,
+		 rk817_bat_get_USB_voltage(battery),
+		 rk817_dc_det_level(battery),
+		 rk817_bat_read(battery, RK817_POWER_EN3) & 0xff,
+		 rk817_bat_read(battery, PMIC_CHRG_OUT) & 0xff,
+		 rk817_bat_read(battery, PMIC_CHRG_IN) & 0xff,
+		 rk817_bat_read(battery, PMIC_CHRG_TERM) & 0xff);
+	if (strlen(rk817_chg_log) + strlen(line) < sizeof(rk817_chg_log))
+		strcat(rk817_chg_log, line);
+}
+
+/*
+ * As the charger of the kernel does before it looks for a charger
+ * (rk817_charge_pre_init() of rk817_charger.c): the 5V output for the USB
+ * line off; and, as it does while the DC detection of the board says a
+ * charger is on (rk817_charge_dc_det_worker()), the boost converter off.
+ * With the output on, the PMIC drives the USB line itself (POWER_EN3 0x07;
+ * the kernel has 0x01 there, with the write masks read as 1). The
+ * charger itself is on by its reset value; the voltage, current and
+ * termination settings are left as they are.
+ *
+ * An enable bit only changes when its write mask is written 1 at the same
+ * time (data sheet, POWER_EN3); writing the mask bits 0 leaves everything
+ * as it was, which is what the first version of this did: uboot.log showed
+ * POWER_EN3 0x07 after every step.
+ */
+static int rk817_charger_init(struct rk817_battery_device *battery)
+{
+	struct udevice *pmic = battery->dev->parent;
+	int clear = RK817_OTG_EN, mask = RK817_OTG_EN_MASK;
+	int value;
+
+	if (!battery->ignore_dc && rk817_dc_det_level(battery) == 1) {
+		clear |= RK817_BOOST_EN;
+		mask |= RK817_BOOST_EN_MASK;
+	}
+
+	value = pmic_reg_read(pmic, RK817_POWER_EN3);
+	if (value < 0)
+		return value;
+
+	return pmic_reg_write(pmic, RK817_POWER_EN3,
+			      (value & ~clear) | mask);
+}
+
+/*
+ * The charger is asked for once at the start, then every second while
+ * charging. The first query asks at once, and does what the kernel does
+ * to the PMIC for a charger (rk817_charger_init()); the log file has the
+ * PMIC before that, right after it, and at the first query 150 ms and a
+ * second later, so that it tells whether the PMIC comes to see the
+ * adapter once it does not drive the USB line itself.
+ *
+ * The wait for the plug-in bit of the PMIC is only for the boots the
+ * charger switched on (ON_SOURCE bit 6: there the bit is the only signal
+ * on the boards without a DC detection, and it comes late). A boot by the
+ * power key does not wait, and a reboot (boot mode NORMAL) neither: its DC
+ * detection says at once whether a charger is on.
+ */
 static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 {
 	struct rk817_battery_device *battery = dev_get_priv(dev);
+	bool online, wait = true;
+	ulong start;
+	int ret;
+#ifdef CONFIG_RKIMG_BOOTLOADER
+	int mode = rockchip_get_boot_mode();
 
-	if (rk817_bat_read(battery, PMIC_SYS_STS) & PLUG_IN_STS)
-		return AC_CHARGER;
-	else
-		return NO_CHARGER;
+	wait = mode == BOOT_MODE_UNDEFINE || mode == BOOT_MODE_CHARGING;
+#endif
+
+	if (battery->power_checked) {
+		online = rk817_bat_power_is_online(battery);
+
+		/*
+		 * For the log: the PMIC 150 ms and 1 s after the init, at
+		 * the first query after each. The charger is asked for at
+		 * every turn of the charge animation, so nothing waits for
+		 * these moments.
+		 */
+		if (!battery->marked_150 &&
+		    get_timer(battery->init_time) >= 150) {
+			battery->marked_150 = true;
+			rk817_chg_log_mark(battery, "i150");
+		}
+		/* a second after the init: does the PMIC see the adapter now? */
+		if (!battery->settled &&
+		    get_timer(battery->init_time) >= SECONDS(1)) {
+			battery->settled = true;
+			rk817_chg_log_mark(battery, "i1000");
+		}
+
+		/*
+		 * For the trace of the charge: when the charger is lost
+		 * later on, what it was seen on last.
+		 */
+		if (battery->was_online && !online) {
+			charge_display_trace("lost", 0);
+			charge_display_trace("sys-sts",
+					     rk817_bat_read(battery,
+								    PMIC_SYS_STS));
+			charge_display_trace("dc", rk817_dc_det_level(battery));
+			charge_display_trace("usb-mv",
+					     rk817_bat_get_USB_voltage(battery));
+		}
+		battery->was_online = online;
+
+		return online;
+	}
+	battery->power_checked = true;
+
+	battery->plug_in_wake = rk817_bat_read(battery, RK817_ON_SOURCE) &
+				RK817_ON_PLUGIN;
+	wait = wait && battery->plug_in_wake;
+
+	/* For the trace of the charge and for uboot.log: the PMIC as found */
+	rk817_dc_det_log_init(battery);
+	rk817_chg_log[0] = '\0';
+	rk817_chg_log_mark(battery, "t0");
+	charge_display_trace("on-src", rk817_bat_read(battery, RK817_ON_SOURCE));
+	charge_display_trace("off-src", rk817_bat_read(battery,
+							RK817_OFF_SOURCE));
+	charge_display_trace("sys-sts", rk817_bat_read(battery, PMIC_SYS_STS));
+	charge_display_trace("dc", rk817_dc_det_level(battery));
+	charge_display_trace("usb-mv", rk817_bat_get_USB_voltage(battery));
+	/*
+	 * POWER_EN3: bit 1 the boost converter, bit 2 the switch that puts
+	 * its 5V on the USB line; CHRG_STS (0xeb): bit 7 battery present,
+	 * bits 6:4 the charging state (000 off, 011 CC/CV), bit 1 USB
+	 * present, bit 0 USB effective.
+	 */
+	charge_display_trace("pen3", rk817_bat_read(battery, RK817_POWER_EN3));
+	charge_display_trace("chgst", rk817_bat_read(battery, PMIC_CHRG_STS));
+
+	start = get_timer(0);
+	online = rk817_bat_power_is_online(battery);
+	while (!online && wait &&
+	       get_timer(start) < battery->charger_detect_timeout_ms) {
+		mdelay(10);
+		online = rk817_bat_power_is_online(battery);
+	}
+	charge_display_trace("detect-ms", get_timer(start));
+
+	/* the PMIC as the kernel sets it for a charger, then a moment to look */
+	ret = rk817_charger_init(battery);
+	charge_display_trace("chg-init", ret);
+	battery->init_time = get_timer(0);
+	rk817_chg_log_mark(battery, "i0");
+
+	return online;
 }
 
 static int rk817_bat_get_usb_state(struct rk817_battery_device *battery)
 {
 	int charger_type;
+
+	/* the bit does not come on every board: the detection decided */
+	if (!(rk817_bat_read(battery, PMIC_SYS_STS) & PLUG_IN_STS) &&
+	    rk817_bat_power_is_online(battery))
+		return DC_CHARGER;
 
 	switch (rk817_bat_dwc_otg_check_dpdm(battery)) {
 	case POWER_SUPPLY_TYPE_UNKNOWN:
@@ -1265,15 +1614,33 @@ static int rk817_bat_get_charger_type(struct rk817_battery_device *battery)
 	u8 val;
 
 	/* check by ic hardware: this check make check work safer */
-	if ((rk817_bat_read(battery, PMIC_SYS_STS) & PLUG_IN_STS) == 0)
+	if (!rk817_bat_power_is_online(battery)) {
+		battery->usb_type_valid = false;
 		return NO_CHARGER;
+	}
 
 	/* virtual or bat not exist */
 	if (battery->virtual_power)
 		return DC_CHARGER;
 
-	/* check USB secondly */
-	chrg_type = rk817_bat_get_usb_state(battery);
+	/*
+	 * check USB secondly: the D+/D- detection of the USB PHY
+	 * (rockchip_chg_get_type()) waits for its timers, 100 to 600 ms for
+	 * the data contact check and 40 ms and 40 ms after it. The fuel gauge
+	 * ran it once in its init and twice in every update (the smoothing
+	 * that comes every 5 s asks a third time, long after the first
+	 * image), and the charge animation updates it twice before its first
+	 * frame: five detections between plugging the charger in and the
+	 * picture. It is done once while the charger stays on, and not
+	 * before the charge animation showed its first frame.
+	 */
+	if (!battery->usb_type_valid) {
+		if (battery->defer_chg_type)
+			return DC_CHARGER;
+		battery->usb_type = rk817_bat_get_usb_state(battery);
+		battery->usb_type_valid = true;
+	}
+	chrg_type = battery->usb_type;
 	if (chrg_type != NO_CHARGER && (battery->rsoc + 500) / 1000 >= 100)
 		chrg_type = CHARGE_FINISH;
 
@@ -1441,7 +1808,6 @@ static int rk817_bat_update_get_soc(struct udevice *dev)
 {
 	struct rk817_battery_device *battery = dev_get_priv(dev);
 	static ulong seconds;
-	int charge_status;
 
 	rk817_bat_update_temperature(battery);
 	battery->rsoc = rk817_bat_get_rsoc(battery);
@@ -1456,12 +1822,11 @@ static int rk817_bat_update_get_soc(struct udevice *dev)
 	    battery->sm_old_cap, battery->smooth_soc,
 	    battery->sm_linek);
 
-	/* set charge current */
+	/* set charge current (once the type of the charger is known) */
 	battery->chrg_type =
 		rk817_bat_get_charger_type(battery);
-	 charge_status = rk817_bat_get_usb_state(battery);
-	if (battery->variant == RK817_ID)
-		rk817_bat_charger_setting(battery, charge_status);
+	if (battery->variant == RK817_ID && battery->usb_type_valid)
+		rk817_bat_charger_setting(battery, battery->usb_type);
 
 	/* fg calc every 5 seconds */
 	if (!seconds)
@@ -1571,6 +1936,7 @@ static int rk817_fg_ofdata_to_platdata(struct udevice *dev)
 {
 	struct rk8xx_priv *rk8xx = dev_get_priv(dev->parent);
 	struct rk817_battery_device *battery = dev_get_priv(dev);
+	ofnode node;
 	int len, value, size;
 	const char *prop;
 	int i;
@@ -1583,6 +1949,32 @@ static int rk817_fg_ofdata_to_platdata(struct udevice *dev)
 
 	battery->dev = dev;
 	battery->variant = rk8xx->variant;
+
+	battery->charger_detect_timeout_ms = dev_read_u32_default(dev,
+				"rockchip,charger-detect-timeout-ms",
+				CHARGER_DETECT_TIMEOUT_MS);
+	if (battery->charger_detect_timeout_ms > 10000)
+		return -EINVAL;
+	battery->ignore_dc =
+		ofnode_read_string(dev_ofnode(dev),
+				   "rockchip,charger-detect-source") &&
+		!strcmp(dev_read_string(dev, "rockchip,charger-detect-source"),
+			"pmic");
+
+	/*
+	 * The device trees of the boards put "dc_det_gpio" on the battery or
+	 * on its charger sibling.
+	 */
+	node = dev_ofnode(dev);
+	if (ofnode_get_property(node, "dc_det_gpio", NULL)) {
+		battery->dc_det_node = node;
+	} else {
+		node = dev_read_subnode(dev->parent, "charger");
+		if (ofnode_valid(node) &&
+		    ofnode_get_property(node, "dc_det_gpio", NULL))
+			battery->dc_det_node = node;
+	}
+
 	/* Parse ocv table */
 	prop = dev_read_prop(dev, "ocv_table", &len);
 	if (!prop) {
@@ -1749,6 +2141,7 @@ static int rk817_fg_init(struct rk817_battery_device *battery)
 	battery->remain_cap = rk817_bat_get_capacity_uah(battery);
 	battery->rsoc = rk817_bat_get_rsoc(battery);
 	battery->sm_linek = rk817_bat_calc_linek(battery);
+	battery->defer_chg_type = true;
 	battery->chrg_type = rk817_bat_get_charger_type(battery);
 	battery->finish_chrg_base = get_timer(0);
 	battery->term_sig_base = get_timer(0);
@@ -1776,6 +2169,22 @@ static int rk817_fg_init(struct rk817_battery_device *battery)
 	DBG("charge type: %d\n", battery->chrg_type);
 
 	return 0;
+}
+
+/*
+ * The charge animation calls this once its first frame is on: from here
+ * on the fuel gauge detects the type of the charger, which it left out
+ * before so that the picture comes up at once.
+ */
+void rk817_charger_type_wanted(struct udevice *dev)
+{
+	struct rk817_battery_device *battery;
+
+	if (!dev || !dev->driver || strcmp(dev->driver->name, "rk817_fg"))
+		return;
+
+	battery = dev_get_priv(dev);
+	battery->defer_chg_type = false;
 }
 
 static int rk817_fg_probe(struct udevice *dev)

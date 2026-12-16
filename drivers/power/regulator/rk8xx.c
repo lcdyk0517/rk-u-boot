@@ -965,11 +965,18 @@ static int _ldo_set_enable(struct udevice *pmic, int ldo, bool enable)
 		} else {
 			return -EINVAL;
 		}
-		if (enable)
-			value = ((1 << ldo) | (1 << (ldo + 4)));
-		else
-			value = ((0 << ldo) | (1 << (ldo + 4)));
-		ret = pmic_reg_write(pmic, en_reg, value);
+		/*
+		 * Four LDOs share a register: enable in the low nibble, active
+		 * discharge in the high one. Only the bits of this LDO may
+		 * change, as the kernel does it: a write of the whole register
+		 * switches the other three off, e.g. the rails of the panel
+		 * (LDO8) and of the SD card (LDO5, LDO6) when the rail of the
+		 * backlight (LDO7) is switched on, and nothing in the charge
+		 * animation switches them on again.
+		 */
+		mask = (1 << ldo) | (1 << (ldo + 4));
+		ret = pmic_clrsetbits(pmic, en_reg, mask,
+				      enable ? mask : (1 << (ldo + 4)));
 		break;
 	}
 

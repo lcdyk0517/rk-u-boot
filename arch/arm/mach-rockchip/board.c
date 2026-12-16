@@ -531,6 +531,15 @@ int board_late_init(void)
 #ifdef CONFIG_ROCKCHIP_USB_BOOT
 	boot_from_udisk();
 #endif
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/*
+	 * The stamp of this boot goes to uboot.log before anything else
+	 * needs the card for long: a boot that nobody sees (the charger
+	 * plugged into the switched off device) leaves it here.
+	 */
+	rockchip_write_distro_log(ROCKCHIP_LOG_RUNNING);
+#endif
+
 #ifdef CONFIG_DM_CHARGE_DISPLAY
 	charge_display();
 #endif
@@ -554,6 +563,10 @@ int board_late_init(void)
 	env_fixup();
 	soc_clk_dump();
 	cmdline_handle();
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/* The traces are complete here: uboot.log on the boot partition */
+	rockchip_write_distro_log(ROCKCHIP_LOG_KERNEL);
+#endif
 	scan_run_cmd();
 #ifdef CONFIG_AMP
 	amp_cpus_on();
@@ -1543,6 +1556,16 @@ char *board_fdt_chosen_bootargs(void *fdt)
 	bootargs_add_dtb_dtbo(fdt, verbose);
 	bootargs_add_partition(verbose);
 	bootargs_add_fwver(verbose);
+#ifdef CONFIG_DM_CHARGE_DISPLAY
+	/* Add after extlinux has replaced bootargs, so diagnostics reach Linux. */
+	charge_display_add_bootargs();
+#endif
+#ifdef CONFIG_DRM_ROCKCHIP
+	rockchip_display_add_bootargs();
+#endif
+#ifdef CONFIG_ROCKCHIP_DMC_FSP
+	rockchip_dmc_fsp_add_bootargs();
+#endif
 	/* WARNING: Must be the last one to handle all "androidboot.xxx" property */
 	bootargs_add_android(verbose);
 

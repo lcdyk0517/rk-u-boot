@@ -21,6 +21,7 @@
 #include <linux/time.h>
 #include <generic-phy.h>
 #include <phy-mipi-dphy.h>
+#include <video_rockchip.h>
 
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
@@ -927,6 +928,18 @@ static void dw_mipi_dsi_enable(struct dw_mipi_dsi *dsi)
 
 	if (dsi->slave)
 		dw_mipi_dsi_enable(dsi->slave);
+
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+	/*
+	 * For the trace of the display: power, video (0) or command (1)
+	 * mode, and the status of the PHY (bit 0: locked, bit 2: clock
+	 * lane, bit 4: data lane 0, both in stop state when set).
+	 */
+	rockchip_display_tracef("dsi", "%x.%x.%x",
+				readl(dsi->base + DSI_PWR_UP),
+				readl(dsi->base + DSI_MODE_CFG),
+				readl(dsi->base + DSI_PHY_STATUS));
+#endif
 }
 
 static void dw_mipi_dsi_disable(struct dw_mipi_dsi *dsi)
@@ -1277,6 +1290,9 @@ static int dw_mipi_dsi_connector_prepare(struct rockchip_connector *conn,
 	struct crtc_state *crtc_state = &state->crtc_state;
 	struct dw_mipi_dsi *dsi = dev_get_priv(conn->dev);
 	unsigned long lane_rate;
+#ifdef CONFIG_ROCKCHIP_PX30
+	u32 val;
+#endif
 
 	memcpy(&dsi->mode, &conn_state->mode, sizeof(struct drm_display_mode));
 	if (dsi->slave) {
@@ -1299,6 +1315,22 @@ static int dw_mipi_dsi_connector_prepare(struct rockchip_connector *conn,
 
 	dw_mipi_dsi_vop_routing(dsi, crtc_state->crtc_id);
 	dw_mipi_dsi_pre_enable(dsi);
+
+#ifdef CONFIG_ROCKCHIP_PX30
+	/*
+	 * This is the only thing that tells whether the DSI output is alive:
+	 * a PHY that does not lock leaves the panel dark while every other
+	 * step of bringing the display up "succeeds".
+	 */
+	val = readl(dsi->base + DSI_PHY_STATUS);
+	if ((val & PHY_LOCK) != PHY_LOCK) {
+		dev_err(dsi->dev, "DSI PHY is not locked (status 0x%x)\n", val);
+		rockchip_display_trace("phy", val);
+		dw_mipi_dsi_post_disable(dsi);
+		return -EIO;
+	}
+	rockchip_display_tracef("link", "%dx%d", dsi->lane_mbps, dsi->lanes);
+#endif
 
 	return 0;
 }
@@ -1344,6 +1376,7 @@ static int dw_mipi_dsi_probe(struct udevice *dev)
 	struct dw_mipi_dsi *dsi = dev_get_priv(dev);
 	const struct dw_mipi_dsi_plat_data *pdata =
 		(const struct dw_mipi_dsi_plat_data *)dev_get_driver_data(dev);
+	int ret;
 	int id;
 
 	dsi->base = dev_read_addr_ptr(dev);
@@ -1362,7 +1395,22 @@ static int dw_mipi_dsi_probe(struct udevice *dev)
 	dsi->data_swap = dev_read_bool(dsi->dev, "rockchip,data-swap");
 	dsi->disable_hold_mode = dev_read_bool(dsi->dev, "disable-hold-mode");
 
-	generic_phy_get_by_name(dev, "dphy", &dsi->dphy.phy);
+	ret = generic_phy_get_by_name(dev, "dphy", &dsi->dphy.phy);
+	if (ret) {
+		/*
+		 * Device trees of PX30 also call the PHY "mipi_dphy", but
+		 * always point at it with "phys". Without the PHY driver only
+		 * the PLL of the PHY gets a divider, its bandgap stays off
+		 * (arch_cpu_init() switches it off) and the DSI output is
+		 * dead, so take the first entry.
+		 */
+#ifdef CONFIG_ROCKCHIP_PX30
+		ret = generic_phy_get_by_index(dev, 0, &dsi->dphy.phy);
+#endif
+		if (ret)
+			debug("DSI: no PHY driver, the PHY is driven from the DSI host: %d\n",
+			      ret);
+	}
 	generic_phy_init(&dsi->dphy.phy);
 
 	rockchip_connector_bind(&dsi->connector, dev, dsi->id, &dw_mipi_dsi_connector_funcs, NULL,

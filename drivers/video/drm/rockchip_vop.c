@@ -27,6 +27,12 @@
 #include "rockchip_crtc.h"
 #include "rockchip_connector.h"
 #include "rockchip_vop.h"
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+#include <video_rockchip.h>
+#ifdef CONFIG_ROCKCHIP_PX30
+#include "rockchip_vop_reg.h"
+#endif
+#endif
 
 static inline int us_to_vertical_line(struct drm_display_mode *mode, int us)
 {
@@ -955,6 +961,27 @@ static int rockchip_vop_enable(struct display_state *state)
 	vop_cfg_done(vop);
 	if (crtc_state->mcu_timing.mcu_pix_total > 0)
 		VOP_CTRL_SET(vop, mcu_hold_mode, 0);
+
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+	/* For the trace of the display: standby, MIPI out and the window */
+	rockchip_display_tracef("vop", "%x.%x.%x",
+				VOP_CTRL_GET(vop, standby),
+				VOP_CTRL_GET(vop, mipi_en),
+				vop_read_reg(vop, vop->win_offset,
+					     &vop->win->enable));
+#ifdef CONFIG_ROCKCHIP_PX30
+	/*
+	 * and whether it scans: the status (with the line counter) now and
+	 * 2 ms later, and the address window 0 reads from
+	 */
+	u32 val = vop_readl(vop, RK3366_LIT_VOP_STATUS);
+
+	mdelay(2);
+	rockchip_display_tracef("scan", "%x.%x.%x", val,
+				vop_readl(vop, RK3366_LIT_VOP_STATUS),
+				vop_readl(vop, RK3366_LIT_WIN0_YRGB_MST0));
+#endif
+#endif
 
 	return 0;
 }

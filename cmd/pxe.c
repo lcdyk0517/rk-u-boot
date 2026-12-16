@@ -15,6 +15,8 @@
 #include <linux/list.h>
 #include <fs.h>
 #include <asm/io.h>
+#include <linux/libfdt.h>
+#include <sysmem.h>
 
 #include "menu.h"
 #include "cli.h"
@@ -476,6 +478,7 @@ struct pxe_label {
 	char *initrd;
 	char *fdt;
 	char *fdtdir;
+	char *fdtoverlays;
 	int ipappend;
 	int attempted;
 	int localboot;
@@ -551,6 +554,9 @@ static void label_destroy(struct pxe_label *label)
 	if (label->fdtdir)
 		free(label->fdtdir);
 
+	if (label->fdtoverlays)
+		free(label->fdtoverlays);
+
 	free(label);
 }
 
@@ -597,6 +603,54 @@ static int label_localboot(struct pxe_label *label)
 
 	return run_command_list(localcmd, strlen(localcmd), 0);
 }
+
+#ifdef CONFIG_OF_LIBFDT_OVERLAY
+/*
+ * Apply the "fdtoverlays" files of a label to the device tree that "fdt"
+ * or "fdtdir" loaded at fdt_addr_r. The tree comes as dtc made it, without
+ * spare room, so it is grown first; bootm reserves totalsize +
+ * CONFIG_SYS_FDT_PAD for the tree afterwards, which is what limits the
+ * growth. The overlays are loaded one at a time to fdtoverlay_addr_r.
+ */
+static int label_apply_overlays(cmd_tbl_t *cmdtp, char *overlays)
+{
+	ulong fdt_addr = env_get_hex("fdt_addr_r", 0);
+	ulong overlay_addr = env_get_hex("fdtoverlay_addr_r", 0);
+	void *fdt = map_sysmem(fdt_addr, 0);
+	int err;
+
+	if (!fdt_addr || !overlay_addr) {
+		printf("No fdt_addr_r or fdtoverlay_addr_r for overlays\n");
+		return -EINVAL;
+	}
+
+	err = fdt_open_into(fdt, fdt, fdt_totalsize(fdt) + CONFIG_SYS_FDT_PAD);
+	if (err) {
+		printf("Failed to grow device tree: %s\n", fdt_strerror(err));
+		return err;
+	}
+
+	while (*overlays) {
+		char *file = strsep(&overlays, " ");
+
+		if (!*file)
+			continue;
+		if (get_relfile_envaddr(cmdtp, file, "fdtoverlay_addr_r") < 0) {
+			printf("Skipping overlay %s for failure retrieving\n",
+			       file);
+			return -ENOENT;
+		}
+		err = fdt_overlay_apply(fdt, map_sysmem(overlay_addr, 0));
+		if (err) {
+			printf("Failed to apply %s: %s\n", file,
+			       fdt_strerror(err));
+			return err;
+		}
+	}
+
+	return 0;
+}
+#endif
 
 /*
  * Boot according to the contents of a pxe_label.
@@ -780,6 +834,12 @@ static int label_boot(cmd_tbl_t *cmdtp, struct pxe_label *label)
 		}
 	}
 
+#ifdef CONFIG_OF_LIBFDT_OVERLAY
+	if (bootm_argv[3] && label->fdtoverlays &&
+	    label_apply_overlays(cmdtp, label->fdtoverlays))
+		return 1;
+#endif
+
 	if (!bootm_argv[3])
 		bootm_argv[3] = env_get("fdt_addr");
 
@@ -828,6 +888,7 @@ enum token_type {
 	T_INCLUDE,
 	T_FDT,
 	T_FDTDIR,
+	T_FDTOVERLAYS,
 	T_ONTIMEOUT,
 	T_IPAPPEND,
 	T_INVALID
@@ -861,6 +922,7 @@ static const struct token keywords[] = {
 	{"fdt", T_FDT},
 	{"devicetreedir", T_FDTDIR},
 	{"fdtdir", T_FDTDIR},
+	{"fdtoverlays", T_FDTOVERLAYS},
 	{"ontimeout", T_ONTIMEOUT,},
 	{"ipappend", T_IPAPPEND,},
 	{NULL, T_INVALID}
@@ -1260,6 +1322,11 @@ static int parse_label(char **c, struct pxe_menu *cfg)
 		case T_FDTDIR:
 			if (!label->fdtdir)
 				err = parse_sliteral(c, &label->fdtdir);
+			break;
+
+		case T_FDTOVERLAYS:
+			if (!label->fdtoverlays)
+				err = parse_sliteral(c, &label->fdtoverlays);
 			break;
 
 		case T_LOCALBOOT:

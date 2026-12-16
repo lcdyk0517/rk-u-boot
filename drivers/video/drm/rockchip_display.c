@@ -67,6 +67,93 @@ static struct base2_info base_parameter;
 static u32 align_size = PAGE_SIZE;
 
 /*
+ * The handhelds have no serial port, so the kernel command line is the only
+ * place left to learn what became of the display. The steps end up as
+ * "uboot.disp=<step>:<result>,..." at the end of the command line
+ * (cat /proc/cmdline); a result of 0 means that the step worked, anything
+ * else is the error it returned.
+ */
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+#define DISPLAY_TRACE_SIZE	320
+static char display_trace[DISPLAY_TRACE_SIZE];
+
+/*
+ * Append "step:value". A step that comes again (the charge animation retries
+ * a display that failed) keeps its place and gets the last result, so that
+ * the trace stays short. A step that does not fit is left out whole.
+ * A value holds no comma: the steps are separated by them.
+ */
+static void display_trace_add(const char *step, const char *value)
+{
+	char entry[48];
+	char *p = display_trace;
+	int len = strlen(display_trace);
+	int step_len = strlen(step);
+	int n = snprintf(entry, sizeof(entry), "%s:%s", step, value);
+
+	if (n < 0 || (size_t)n >= sizeof(entry))
+		return;
+
+	while (p < display_trace + len) {
+		char *next = strchr(p, ',');
+		int l = next ? next - p : display_trace + len - p;
+
+		if (l > step_len && !strncmp(p, step, step_len) &&
+		    p[step_len] == ':') {
+			if ((size_t)(len - l + n) >= sizeof(display_trace))
+				return;
+			memmove(p + n, p + l, display_trace + len - p - l + 1);
+			memcpy(p, entry, n);
+			return;
+		}
+		if (!next)
+			break;
+		p = next + 1;
+	}
+
+	if ((size_t)(len + n + 1) >= sizeof(display_trace))
+		return;
+	if (len)
+		display_trace[len++] = ',';
+	memcpy(display_trace + len, entry, n + 1);
+}
+
+void rockchip_display_trace(const char *step, int result)
+{
+	char value[12];
+
+	snprintf(value, sizeof(value), "%d", result);
+	display_trace_add(step, value);
+}
+
+void rockchip_display_tracef(const char *step, const char *fmt, ...)
+{
+	char value[24];
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(value, sizeof(value), fmt, args);
+	va_end(args);
+	display_trace_add(step, value);
+}
+
+const char *rockchip_display_trace_str(void)
+{
+	return display_trace;
+}
+
+void rockchip_display_add_bootargs(void)
+{
+	char argument[DISPLAY_TRACE_SIZE + sizeof("uboot.disp=")];
+
+	if (!display_trace[0])
+		return;
+	snprintf(argument, sizeof(argument), "uboot.disp=%s", display_trace);
+	env_update("bootargs", argument);
+}
+#endif
+
+/*
  * the phy types are used by different connectors in public.
  * The current version only has inno hdmi phy for hdmi and tve.
  */
@@ -255,6 +342,13 @@ static unsigned long get_display_size(void)
 {
 	return memory_end - memory_start;
 }
+
+/*
+ * For the trace: displays brought up; animation frames not read and frames
+ * put on the screen
+ */
+static int display_inits;
+static int bmp_fails, bmp_shown;
 
 static unsigned long get_single_cubic_lut_size(void)
 {
@@ -795,6 +889,7 @@ static int display_enable(struct display_state *state)
 	struct crtc_state *crtc_state = &state->crtc_state;
 	const struct rockchip_crtc *crtc = crtc_state->crtc;
 	const struct rockchip_crtc_funcs *crtc_funcs = crtc->funcs;
+	int err;
 
 	if (!state->is_init)
 		return -EINVAL;
@@ -805,14 +900,41 @@ static int display_enable(struct display_state *state)
 	if (crtc_funcs->prepare)
 		crtc_funcs->prepare(state);
 
-	if (state->enabled_at_spl == false)
-		rockchip_connector_pre_enable(state);
+	if (state->enabled_at_spl == false) {
+		err = rockchip_connector_pre_enable(state);
+		if (err) {
+			/*
+			 * Nothing is lit. Leave the route as not initialised,
+			 * otherwise it is handed over to the kernel as a
+			 * running display and the kernel keeps it as it is,
+			 * dark, until a full modeset.
+			 */
+			rockchip_display_trace("enable", err);
+			printf("failed to enable the display: %d\n", err);
+			rockchip_connector_post_disable(state);
+			if (crtc_funcs->disable)
+				crtc_funcs->disable(state);
+			state->is_enable = false;
+			state->is_init = false;
+			return err;
+		}
+	}
 
 	if (crtc_funcs->enable)
 		crtc_funcs->enable(state);
 
-	if (state->enabled_at_spl == false)
-		rockchip_connector_enable(state);
+	if (state->enabled_at_spl == false) {
+		err = rockchip_connector_enable(state);
+		rockchip_display_trace("lit", err);
+		if (state->conn_state.connector->panel)
+			rockchip_display_trace("backlight",
+				state->conn_state.connector->panel->backlight ? 1 : 0);
+		/*
+		 * Handed over to the kernel only when nothing failed: the
+		 * kernel would keep a dark panel or a dark backlight as it is.
+		 */
+		state->is_lit = !err;
+	}
 
 	if (crtc_funcs->post_enable)
 		crtc_funcs->post_enable(state);
@@ -863,6 +985,7 @@ static int display_disable(struct display_state *state)
 
 	state->is_enable = 0;
 	state->is_init = 0;
+	state->is_lit = false;
 
 	return 0;
 }
@@ -905,6 +1028,266 @@ check_fail:
 	return ret;
 }
 
+struct rockchip_logo_cache *find_or_alloc_logo_cache(const char *bmp, int rotate);
+
+/*
+ * Enlarge by bilinear interpolation: sample the source at the centre of
+ * every destination pixel and mix the four neighbours around it. Pixels are
+ * 4 bytes and every byte is handled the same way, so the channel order does
+ * not matter here. Source positions are in 16.16 fixed point.
+ */
+static int logo_enlarge(u8 *dst, int dst_w, int dst_h,
+			const u8 *src, int src_w, int src_h)
+{
+	int *sx16, x, y, c;
+
+	sx16 = malloc(dst_w * sizeof(*sx16));
+	if (!sx16)
+		return -ENOMEM;
+
+	/* Centre of destination pixel x, in source coordinates */
+	for (x = 0; x < dst_w; x++) {
+		s64 sx = ((s64)(2 * x + 1) * src_w << 15) / dst_w - (1 << 15);
+
+		sx16[x] = clamp_t(s64, sx, 0, (src_w - 1) << 16);
+	}
+
+	for (y = 0; y < dst_h; y++) {
+		s64 sy = ((s64)(2 * y + 1) * src_h << 15) / dst_h - (1 << 15);
+		int y0, fy;
+
+		sy = clamp_t(s64, sy, 0, (src_h - 1) << 16);
+		y0 = sy >> 16;
+		fy = sy & 0xffff;
+
+		for (x = 0; x < dst_w; x++) {
+			/* The last column and row have no right/lower neighbour */
+			const u8 *p00 = src + (y0 * src_w + (sx16[x] >> 16)) * 4;
+			const u8 *p10 = (sx16[x] >> 16) + 1 < src_w ? p00 + 4 : p00;
+			const u8 *p01 = y0 + 1 < src_h ? p00 + src_w * 4 : p00;
+			const u8 *p11 = (sx16[x] >> 16) + 1 < src_w ? p01 + 4 : p01;
+			int fx = sx16[x] & 0xffff;
+			int w00, w10, w01, w11;
+
+			/*
+			 * Each factor is up to 65536, so their product does not
+			 * fit in 32 bits (65536 squared is 2^32): as int it
+			 * wraps, and most of the pixels turn to noise.
+			 */
+			w00 = (s64)(65536 - fx) * (65536 - fy) >> 16;
+			w10 = (s64)fx * (65536 - fy) >> 16;
+			w01 = (s64)(65536 - fx) * fy >> 16;
+			w11 = (s64)fx * fy >> 16;
+
+			for (c = 0; c < 4; c++)
+				*dst++ = (p00[c] * w00 + p10[c] * w10 +
+					  p01[c] * w01 + p11[c] * w11 +
+					  32768) >> 16;
+		}
+	}
+
+	free(sx16);
+
+	return 0;
+}
+
+/*
+ * Shrink by averaging the source rectangle behind every destination pixel,
+ * which keeps thin lines from breaking up. The rectangle edges are the
+ * integer positions of x * src / dst; as the image only shrinks, every
+ * destination pixel covers at least one source pixel.
+ */
+static int logo_shrink(u8 *dst, int dst_w, int dst_h,
+		       const u8 *src, int src_w, int src_h)
+{
+	int *xe, *ye, x, y, c;
+
+	xe = malloc((dst_w + 1) * sizeof(*xe));
+	ye = malloc((dst_h + 1) * sizeof(*ye));
+	if (!xe || !ye)
+		goto out;
+
+	for (x = 0; x < dst_w; x++) {
+		xe[x] = x * src_w / dst_w;
+		if (x && xe[x] <= xe[x - 1])
+			xe[x] = xe[x - 1] + 1;
+	}
+	for (y = 0; y < dst_h; y++) {
+		ye[y] = y * src_h / dst_h;
+		if (y && ye[y] <= ye[y - 1])
+			ye[y] = ye[y - 1] + 1;
+	}
+	xe[dst_w] = src_w;
+	ye[dst_h] = src_h;
+
+	for (y = 0; y < dst_h; y++) {
+		for (x = 0; x < dst_w; x++) {
+			u32 sum[4] = { 0 };
+			int sx, sy, n;
+
+			for (sy = ye[y]; sy < ye[y + 1]; sy++) {
+				const u8 *row = src + sy * src_w * 4;
+
+				for (sx = xe[x]; sx < xe[x + 1]; sx++)
+					for (c = 0; c < 4; c++)
+						sum[c] += row[sx * 4 + c];
+			}
+			n = (xe[x + 1] - xe[x]) * (ye[y + 1] - ye[y]);
+			for (c = 0; c < 4; c++)
+				*dst++ = (sum[c] + n / 2) / n;
+		}
+	}
+
+out:
+	free(xe);
+	free(ye);
+
+	return xe && ye ? 0 : -ENOMEM;
+}
+
+/*
+ * The size an image takes in a box of the screen: the smaller of the two
+ * scales, so that it fits in the box and one of its edges reaches it (the
+ * box width limits when box_w / src_w <= box_h / src_h), in even sizes
+ * and never past the box because of rounding. Returns 0 when the image
+ * needs no scaling.
+ */
+static int logo_fit_size(const struct logo_info *logo, u32 box_w, u32 box_h,
+			 u32 *dst_w, u32 *dst_h)
+{
+	if ((u64)logo->height * box_w <= (u64)logo->width * box_h) {
+		*dst_w = box_w;
+		*dst_h = (u64)logo->height * box_w / logo->width;
+	} else {
+		*dst_h = box_h;
+		*dst_w = (u64)logo->width * box_h / logo->height;
+	}
+	*dst_w = min_t(u64, *dst_w, box_w) & ~1;
+	*dst_h = min_t(u64, *dst_h, box_h) & ~1;
+
+	return !(*dst_w < 2 || *dst_h < 2 ||
+		 (*dst_w == logo->width && *dst_h == logo->height));
+}
+
+/* Scale the image of "logo" to dst_w x dst_h, in place for the display */
+static void logo_scale_render(struct logo_info *logo, void *dst,
+			      u32 dst_w, u32 dst_h)
+{
+	int dst_size = dst_w * dst_h * (logo->bpp >> 3);
+
+	if (dst_w <= logo->width && dst_h <= logo->height)
+		logo_shrink(dst, dst_w, dst_h, (const u8 *)logo->mem,
+			    logo->width, logo->height);
+	else
+		logo_enlarge(dst, dst_w, dst_h, (const u8 *)logo->mem,
+			     logo->width, logo->height);
+	flush_dcache_range((ulong)dst, ALIGN((ulong)dst + dst_size,
+					     CONFIG_SYS_CACHELINE_SIZE));
+}
+
+/*
+ * Scale the logo to the screen in proportion until one of its edges
+ * reaches it; the display code centers what is left. A "fullscreen" route
+ * gets exactly the screen size instead. The window that shows the logo has
+ * no scaler on px30, so this is done in software and the result is shown
+ * 1:1; the kernel gets logo_kernel.bmp with the same treatment and puts
+ * it at the same place, so the handover does not jump.
+ */
+static void logo_fit_scale(struct display_state *state, int hdisplay,
+			   int vdisplay)
+{
+	struct rockchip_logo_cache *logo_cache;
+	struct logo_info *logo = &state->logo;
+	u32 dst_w, dst_h;
+	void *dst;
+
+	if (!state->logo_fit || logo->fitted || !logo->mem)
+		return;
+
+	logo->fitted = true;
+
+	if (state->logo_mode == ROCKCHIP_DISPLAY_FULLSCREEN) {
+		dst_w = hdisplay;
+		dst_h = vdisplay;
+		if (dst_w < 2 || dst_h < 2 ||
+		    (dst_w == logo->width && dst_h == logo->height))
+			return;
+	} else if (!logo_fit_size(logo, hdisplay, vdisplay, &dst_w, &dst_h)) {
+		return;
+	}
+
+	dst = get_display_buffer(dst_w * dst_h * (logo->bpp >> 3));
+	if (!dst)
+		return;
+
+	logo_scale_render(logo, dst, dst_w, dst_h);
+
+	printf("logo: %dx%d scaled to %dx%d\n", logo->width, logo->height,
+	       dst_w, dst_h);
+
+	logo->mem = dst;
+	logo->width = dst_w;
+	logo->height = dst_h;
+
+	/* Keep the cache in step, so that this happens once per logo */
+	logo_cache = find_or_alloc_logo_cache(logo->name, logo->rotate);
+	if (logo_cache)
+		memcpy(&logo_cache->logo, logo, sizeof(*logo));
+}
+
+/*
+ * The charge frames (440x220) are one set for every screen: turned like
+ * the boot logo, and as the window has no scaler scaled in software to
+ * this part of the screen in each direction, as large as fits in it, so
+ * whichever edge reaches the part first sets the size. They come in
+ * turn, so the scaled copies are not kept with the frames in the logo
+ * cache: one buffer serves them all. The cache holds the frames as they
+ * are in the files.
+ */
+#define CHARGE_FRAME_NUM	2
+#define CHARGE_FRAME_DEN	5
+
+static void charge_frame_scale(struct display_state *state, int hdisplay,
+			       int vdisplay)
+{
+	struct logo_info *logo = &state->logo;
+	u32 dst_w, dst_h;
+	int dst_size;
+
+	if (state->logo_fit || !logo->mem)
+		return;
+
+	if (!logo_fit_size(logo, hdisplay * CHARGE_FRAME_NUM / CHARGE_FRAME_DEN,
+			   vdisplay * CHARGE_FRAME_NUM / CHARGE_FRAME_DEN,
+			   &dst_w, &dst_h))
+		return;
+
+	dst_size = dst_w * dst_h * (logo->bpp >> 3);
+	if (!state->charge_buf || state->charge_buf_size < dst_size) {
+		state->charge_buf = get_display_buffer(dst_size);
+		if (!state->charge_buf) {
+			printf("failed to alloc memory to scale the charge frame\n");
+			return;
+		}
+		state->charge_buf_size = dst_size;
+	}
+
+	logo_scale_render(logo, state->charge_buf, dst_w, dst_h);
+
+	logo->mem = state->charge_buf;
+	logo->width = dst_w;
+	logo->height = dst_h;
+}
+
+static void logo_scale(struct display_state *state, int hdisplay,
+		       int vdisplay)
+{
+	if (state->logo_fit)
+		logo_fit_scale(state, hdisplay, vdisplay);
+	else
+		charge_frame_scale(state, hdisplay, vdisplay);
+}
+
 static int display_logo(struct display_state *state)
 {
 	struct crtc_state *crtc_state = &state->crtc_state;
@@ -919,7 +1302,18 @@ static int display_logo(struct display_state *state)
 	if (state->is_init)
 		return 0;
 
+	/*
+	 * For the trace: how often the display was brought up. It is once
+	 * in a boot; more means the charge animation switched it off and
+	 * on again.
+	 */
+	rockchip_display_trace("inits", ++display_inits);
+
 	ret = display_init(state);
+	rockchip_display_trace("init", state->is_init ? 0 : (ret ? ret : -ENODEV));
+	rockchip_display_tracef("mode", "%dx%d@%d", conn_state->mode.hdisplay,
+				conn_state->mode.vdisplay,
+				drm_mode_vrefresh(&conn_state->mode));
 	/*
 	 * At ROCKCHIP_DRM_FBD_FROM_RTOS mode:
 	 *
@@ -949,6 +1343,7 @@ static int display_logo(struct display_state *state)
 	}
 	hdisplay = conn_state->mode.crtc_hdisplay;
 	vdisplay = conn_state->mode.vdisplay;
+	logo_scale(state, hdisplay, vdisplay);
 	crtc_state->src_rect.w = logo->width;
 	crtc_state->src_rect.h = logo->height;
 	crtc_state->src_rect.x = 0;
@@ -1003,12 +1398,17 @@ static int display_logo(struct display_state *state)
 	}
 
 	ret = display_check(state);
+	rockchip_display_trace("check", ret);
 	if (ret)
 		return ret;
 
 	ret = display_set_plane(state, 0);
-	if (ret)
+	rockchip_display_trace("plane", ret);
+	if (ret) {
+		/* not handed over either, see display_enable() */
+		state->is_init = false;
 		return ret;
+	}
 
 	/* At ROCKCHIP_DRM_FBD_FROM_UBOOT_TO_RTOS mode:
 	 *
@@ -1021,9 +1421,11 @@ static int display_logo(struct display_state *state)
 			return ret;
 	}
 
-	display_enable(state);
+	ret = display_enable(state);
+	if (!ret)
+		rockchip_display_trace("enable", 0);
 
-	return 0;
+	return ret;
 }
 
 static int display_bmp(struct display_state *state)
@@ -1054,6 +1456,7 @@ static int display_bmp(struct display_state *state)
 	}
 	hdisplay = conn_state->mode.crtc_hdisplay;
 	vdisplay = conn_state->mode.vdisplay;
+	logo_scale(state, hdisplay, vdisplay);
 	crtc_state->src_rect.w = logo->width;
 	crtc_state->src_rect.h = logo->height;
 	crtc_state->src_rect.x = 0;
@@ -1403,7 +1806,17 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name, uintptr_t
 		return 0;
 	}
 
-	bmp_data = malloc(MAX_IMAGE_BYTES);
+	/* What is loaded now is the image as it is in the file */
+	strncpy(logo->name, bmp_name, sizeof(logo->name) - 1);
+	logo->name[sizeof(logo->name) - 1] = '\0';
+	logo->fitted = false;
+
+	/*
+	 * Aligned to the cache line: the file system reads a misaligned
+	 * buffer sector by sector, which takes the better part of a second
+	 * for a logo.
+	 */
+	bmp_data = memalign(ARCH_DMA_MINALIGN, MAX_IMAGE_BYTES);
 	if (!bmp_data) {
 		printf("failed to alloc bmp data\n");
 		return -ENOMEM;
@@ -1414,13 +1827,32 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name, uintptr_t
 	if (addr) {
 		len = MAX_IMAGE_BYTES;
 		memcpy(bmp_data, (void *)addr, MAX_IMAGE_BYTES);
-	} else {
-		len = rockchip_read_resource_file(bmp_data, bmp_name, 0, MAX_IMAGE_BYTES);
-		if (len < 0) {
+	}
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+	/*
+	 * logo.bmp and the charge animation frames are plain files on the
+	 * bootable partition; only a device without the file falls back to
+	 * the resource image.
+	 */
+	else {
+		len = rockchip_read_distro_file(bmp_data, bmp_name, MAX_IMAGE_BYTES);
+		if (len < 0)
+			len = rockchip_read_resource_file(bmp_data, bmp_name, 0,
+							  MAX_IMAGE_BYTES);
+		if (len <= 0) {
 			ret = -EINVAL;
 			goto free_bmp_data;
 		}
 	}
+#else
+	else {
+		len = rockchip_read_resource_file(bmp_data, bmp_name, 0, MAX_IMAGE_BYTES);
+		if (len <= 0) {
+			ret = -EINVAL;
+			goto free_bmp_data;
+		}
+	}
+#endif
 
 	/* analyse the BMP */
 	code = bmp_analyse(&bmp, len, bmp_data);
@@ -1656,6 +2088,7 @@ int rockchip_show_bmp_by_address(const char *bmp, uintptr_t addr)
 
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->charge_logo_mode;
+		s->logo_fit = false;
 		if (load_bmp_logo(&s->logo, bmp, addr))
 			continue;
 		ret = display_bmp(s);
@@ -1677,12 +2110,26 @@ int rockchip_show_bmp(const char *bmp)
 
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->charge_logo_mode;
-		if (load_bmp_logo(&s->logo, bmp, 0))
+		/* the charge frames take the same rotation as the boot logo */
+		s->logo.rotate = s->logo_rotate;
+		/* and are scaled to the screen from the file, not the logo's copy */
+		s->logo_fit = false;
+		if (load_bmp_logo(&s->logo, bmp, 0)) {
+			/* for the trace: frames of the animation that could not be read */
+			rockchip_display_trace("noframe", ++bmp_fails);
 			continue;
+		}
 		if (!s->is_init)
 			ret = display_logo(s);
 		else
 			ret = display_bmp(s);
+		/*
+		 * For the trace of the display: the frames put on the screen,
+		 * so that a charge animation that ran is told apart from one
+		 * that was never entered.
+		 */
+		if (!ret)
+			rockchip_display_trace("frames", ++bmp_shown);
 	}
 
 	return ret;
@@ -1698,12 +2145,19 @@ int rockchip_show_logo(void)
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->logo_mode;
 		s->logo.rotate = s->logo_rotate;
-		if (load_bmp_logo(&s->logo, s->ulogo_name, 0)) {
+		/* the boot logo fills the screen in proportion */
+		s->logo_fit = true;
+		ret = load_bmp_logo(&s->logo, s->ulogo_name, 0);
+		rockchip_display_trace("logo", ret);
+		if (ret) {
 			printf("failed to display uboot logo\n");
-		} else {
+		} else if (!s->is_init) {
 			ret = display_logo(s);
 			if (ret == -EAGAIN)
 				ms = s;
+		} else {
+			/* After the charge animation: swap the frame for the logo */
+			ret = display_bmp(s);
 		}
 		/* Load kernel bmp in rockchip_display_fixup() later */
 	}
@@ -2542,26 +2996,65 @@ void rockchip_display_fixup(void *blob)
 	u64 aligned_memory_size;
 	ulong vidcon_fb_addr = 0;
 	bool is_logo_init = 0;
+	bool handover;
 	u8 active_display_num = 0;
+
+	/*
+	 * The kernel keeps panel and backlight as they are and shows
+	 * logo_kernel.bmp in place of the boot logo; its framebuffer console
+	 * then starts with a copy of that frame (rockchip_drm_fb_copy_logo()
+	 * of the kernel). A boot menu forbids it with "uboot.fixup=
+	 * nohandover" in extlinux.conf: then the kernel brings the panel up
+	 * itself and logo_kernel.bmp is not shown.
+	 */
+	handover = IS_ENABLED(CONFIG_ROCKCHIP_DISTRO_LOGO_HANDOVER) &&
+		   env_get("uboot_handover") &&
+		   !strcmp(env_get("uboot_handover"), "1");
 
 	if (fdt_node_offset_by_compatible(blob, 0, memory_compatible) >= 0) {
 		list_for_each_entry(s, &rockchip_display_list, head) {
 			if (s->is_init) {
+				is_logo_init = true;
+				s->logo.rotate = s->logo_rotate;
+				s->logo_fit = true;
+				vidcon_fb_addr = s->vidcon_fb_addr;
+				/*
+				 * Without the handover the kernel brings the
+				 * panel up itself and needs no frame of U-Boot;
+				 * the memory of the logo is reserved below all
+				 * the same, the VOP scans it until the kernel
+				 * has brought the panel up.
+				 */
+				if (!handover)
+					continue;
 				ret = load_bmp_logo(&s->logo, s->klogo_name, 0);
+				/* For the trace of the display: logo_kernel.bmp read */
+				rockchip_display_trace("klogo", ret);
+#ifdef CONFIG_ROCKCHIP_DISTRO_LOGO
+				/* No second image: hand the boot logo over as it is */
+				if (ret)
+					ret = load_bmp_logo(&s->logo, s->ulogo_name, 0);
+#endif
 				if (ret < 0) {
 					s->is_klogo_valid = false;
 					printf("VP%d fail to load kernel logo\n",
 					       s->crtc_state.crtc_id);
 				} else {
+					logo_fit_scale(s, s->conn_state.mode.crtc_hdisplay,
+						       s->conn_state.mode.vdisplay);
 					s->is_klogo_valid = true;
+					/* For the trace of the display: the frame handed over */
+					rockchip_display_tracef("ksize", "%dx%d",
+								s->logo.width,
+								s->logo.height);
 				}
 				vidcon_fb_addr = s->vidcon_fb_addr;
 			}
-			is_logo_init |= s->is_init;
 		}
 
 		if (!is_logo_init) {
 			printf("The display is not initialized, skip display fixup\n");
+			rockchip_display_trace("handover", 0);
 			return;
 		}
 
@@ -2591,6 +3084,11 @@ void rockchip_display_fixup(void *blob)
 			if (offset < 0)
 				printf("failed to reserve drm-cubic-lut memory\n");
 		}
+
+		if (!handover) {
+			rockchip_display_trace("handover", 0);
+			return;
+		}
 	} else {
 		printf("can't found %s, use rockchip,fb-logo\n", memory_compatible);
 		/* Compatible with rkfb display, only need reserve memory */
@@ -2602,6 +3100,7 @@ void rockchip_display_fixup(void *blob)
 		else
 			list_for_each_entry(s, &rockchip_display_list, head)
 				load_kernel_bmp_logo(&s->logo, s->klogo_name);
+		rockchip_display_trace("handover", 0);
 		return;
 	}
 
@@ -2613,8 +3112,10 @@ void rockchip_display_fixup(void *blob)
 		if (s->crtc_state.crtc->funcs->fixup_dts && !s->crtc_state.crtc->assign_plane)
 			s->crtc_state.crtc->funcs->fixup_dts(s, blob);
 
-		if (!s->is_init || !s->is_klogo_valid)
+		if (!s->is_init || !s->is_klogo_valid || !s->is_lit) {
+			rockchip_display_trace("handover", 0);
 			continue;
+		}
 
 		conn = s->conn_state.connector;
 		if (!conn)
@@ -2699,13 +3200,21 @@ void rockchip_display_fixup(void *blob)
 			}
 		}
 
-		if (s->conn_state.disp_info->cubic_lut_data.size &&
+		/* disp_info is NULL without a baseparameter, as on these consoles */
+		if (s->conn_state.disp_info &&
+		    s->conn_state.disp_info->cubic_lut_data.size &&
 		    CONFIG_ROCKCHIP_CUBIC_LUT_SIZE)
 			FDT_SET_U32("cubic_lut,offset", get_cubic_lut_offset(s->crtc_state.crtc_id));
 
 #undef FDT_SET_U32
 		active_display_num++;
 	}
+
+	rockchip_display_trace("handover", active_display_num);
+#ifdef CONFIG_ROCKCHIP_EARLY_DISTRO_DTB
+	/* uboot.log gets what was handed over (klogo, ksize, handover) too */
+	rockchip_write_distro_log(ROCKCHIP_LOG_KERNEL);
+#endif
 
 	if (active_display_num > 1) {
 		dmc_offset = fdt_path_offset(blob, "/dmc");

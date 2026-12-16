@@ -335,6 +335,8 @@ struct connector_state {
 struct logo_info {
 	int mode;
 	int rotate;
+	char name[20];
+	bool fitted;		/* already scaled by logo_fit_scale() */
 	char *mem;
 	bool ymirror;
 	u32 offset;
@@ -367,12 +369,17 @@ struct display_state {
 	int logo_mode;
 	int charge_logo_mode;
 	int logo_rotate;
+	bool logo_fit;		/* scale the logo to the screen */
+	void *charge_buf;	/* the charge frames scaled to the screen, one for all */
+	int charge_buf_size;
 	void *mem_base;
 	int mem_size;
 
 	int enable;
 	int is_init;
 	int is_enable;
+	/* the panel and its backlight were switched on without an error */
+	bool is_lit;
 	bool is_klogo_valid;
 	bool force_output;
 	bool enabled_at_spl;

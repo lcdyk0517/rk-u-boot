@@ -19,6 +19,7 @@
 #include <dm/uclass-id.h>
 #include <linux/media-bus-format.h>
 #include <power/regulator.h>
+#include <video_rockchip.h>
 
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
@@ -61,6 +62,7 @@ struct rockchip_panel_plat {
 
 struct rockchip_panel_priv {
 	struct udevice *power_supply;
+	struct udevice *backlight_supply;
 	struct spi_slave *spi_slave;
 	struct gpio_desc enable_gpio;
 	struct gpio_desc reset_gpio;
@@ -288,6 +290,36 @@ static int rockchip_panel_send_dsi_cmds(struct mipi_dsi_device *dsi,
 	return 0;
 }
 
+/*
+ * A rail of the panel is brought to its voltage and switched on. The voltage
+ * is set when the device tree fixes it (min == max): the bootloader does not
+ * switch the rail afterwards, so the rail keeps that voltage. The regulator
+ * of a "regulator-fixed" has no voltage to set.
+ */
+static int panel_supply_enable(struct udevice *supply)
+{
+	struct dm_regulator_uclass_platdata *uc_pdata;
+	int ret;
+
+	if (!supply)
+		return 0;
+
+	uc_pdata = dev_get_uclass_platdata(supply);
+	if (uc_pdata->type != REGULATOR_TYPE_FIXED &&
+	    (uc_pdata->flags & REGULATOR_FLAG_AUTOSET_UV)) {
+		ret = regulator_set_value(supply, uc_pdata->min_uV);
+		if (ret)
+			printf("failed to set %s to %d uV: %d\n",
+			       supply->name, uc_pdata->min_uV, ret);
+	}
+
+	ret = regulator_set_enable(supply, true);
+	if (ret)
+		printf("failed to enable %s: %d\n", supply->name, ret);
+
+	return ret;
+}
+
 static void panel_simple_prepare(struct rockchip_panel *panel)
 {
 	struct rockchip_panel_plat *plat = dev_get_platdata(panel->dev);
@@ -295,8 +327,23 @@ static void panel_simple_prepare(struct rockchip_panel *panel)
 	struct mipi_dsi_device *dsi = dev_get_parent_platdata(panel->dev);
 	int ret;
 
-	if (priv->power_supply)
-		regulator_set_enable(priv->power_supply, !plat->power_invert);
+	if (!plat->power_invert)
+		ret = panel_supply_enable(priv->power_supply);
+	else if (priv->power_supply)
+		ret = regulator_set_enable(priv->power_supply, false);
+	else
+		ret = 0;
+	/*
+	 * The rail of the backlight from the panel's "backlight-supply"; some
+	 * consoles have it here only, not in the backlight's node.
+	 */
+	if (!ret)
+		ret = panel_supply_enable(priv->backlight_supply);
+	/*
+	 * For the trace of the display: the result of switching the rails of
+	 * the panel on (0: on, or there is no such rail).
+	 */
+	rockchip_display_trace("supply", ret);
 
 	if (dm_gpio_is_valid(&priv->enable_gpio))
 		dm_gpio_set_value(&priv->enable_gpio, 1);
@@ -327,6 +374,7 @@ static void panel_simple_prepare(struct rockchip_panel *panel)
 			ret = rockchip_panel_send_dsi_cmds(dsi, plat->on_cmds);
 		if (ret)
 			printf("failed to send on cmds: %d\n", ret);
+		rockchip_display_trace("cmds", ret);
 	}
 }
 
@@ -356,6 +404,9 @@ static void panel_simple_unprepare(struct rockchip_panel *panel)
 	if (dm_gpio_is_valid(&priv->enable_gpio))
 		dm_gpio_set_value(&priv->enable_gpio, 0);
 
+	if (priv->backlight_supply)
+		regulator_set_enable(priv->backlight_supply, false);
+
 	if (priv->power_supply)
 		regulator_set_enable(priv->power_supply, plat->power_invert);
 
@@ -363,12 +414,39 @@ static void panel_simple_unprepare(struct rockchip_panel *panel)
 		mdelay(plat->delay.unprepare);
 }
 
+static int panel_supply_state(struct udevice *supply)
+{
+	int val;
+
+	if (!supply)
+		return -1;
+
+	val = regulator_get_enable(supply);
+
+	return val < 0 ? -1 : val;
+}
+
 static void panel_simple_enable(struct rockchip_panel *panel)
 {
 	struct rockchip_panel_plat *plat = dev_get_platdata(panel->dev);
+	struct rockchip_panel_priv *priv = dev_get_priv(panel->dev);
 
 	if (plat->delay.enable)
 		mdelay(plat->delay.enable);
+
+	/*
+	 * For the trace of the display: the panel pins as requested, enable
+	 * (1: on) and reset (0: released), whatever their polarity is; then
+	 * the rails of the panel as the regulator reads back (1: on, -1:
+	 * there is no such rail or it cannot be read).
+	 */
+	rockchip_display_tracef("gpio", "%d.%d.%d.%d",
+				dm_gpio_is_valid(&priv->enable_gpio) ?
+				dm_gpio_get_value(&priv->enable_gpio) : -1,
+				dm_gpio_is_valid(&priv->reset_gpio) ?
+				dm_gpio_get_value(&priv->reset_gpio) : -1,
+				panel_supply_state(priv->power_supply),
+				panel_supply_state(priv->backlight_supply));
 }
 
 static void panel_simple_disable(struct rockchip_panel *panel)
@@ -386,6 +464,18 @@ static const struct rockchip_panel_funcs rockchip_panel_funcs = {
 	.disable = panel_simple_disable,
 };
 
+static unsigned int panel_delay(struct udevice *dev, const char *step)
+{
+	char name[40];
+
+	snprintf(name, sizeof(name), "uboot-%s-delay-ms", step);
+	if (dev_read_u32_default(dev, name, -1U) != -1U)
+		return dev_read_u32_default(dev, name, 0);
+
+	snprintf(name, sizeof(name), "%s-delay-ms", step);
+	return dev_read_u32_default(dev, name, 0);
+}
+
 static int rockchip_panel_ofdata_to_platdata(struct udevice *dev)
 {
 	struct rockchip_panel_plat *plat = dev_get_platdata(dev);
@@ -395,12 +485,17 @@ static int rockchip_panel_ofdata_to_platdata(struct udevice *dev)
 
 	plat->power_invert = dev_read_bool(dev, "power-invert");
 
-	plat->delay.prepare = dev_read_u32_default(dev, "prepare-delay-ms", 0);
-	plat->delay.unprepare = dev_read_u32_default(dev, "unprepare-delay-ms", 0);
-	plat->delay.enable = dev_read_u32_default(dev, "enable-delay-ms", 0);
-	plat->delay.disable = dev_read_u32_default(dev, "disable-delay-ms", 0);
-	plat->delay.init = dev_read_u32_default(dev, "init-delay-ms", 0);
-	plat->delay.reset = dev_read_u32_default(dev, "reset-delay-ms", 0);
+	/*
+	 * "uboot-<step>-delay-ms" is the delay the bootloader has to keep:
+	 * the panel comes up from a cold power-on here, while the kernel
+	 * usually finds it running or asleep.
+	 */
+	plat->delay.prepare = panel_delay(dev, "prepare");
+	plat->delay.unprepare = panel_delay(dev, "unprepare");
+	plat->delay.enable = panel_delay(dev, "enable");
+	plat->delay.disable = panel_delay(dev, "disable");
+	plat->delay.init = panel_delay(dev, "init");
+	plat->delay.reset = panel_delay(dev, "reset");
 
 	plat->bus_format = dev_read_u32_default(dev, "bus-format",
 						MEDIA_BUS_FMT_RGB888_1X24);
@@ -469,6 +564,14 @@ static int rockchip_panel_probe(struct udevice *dev)
 					   "power-supply", &priv->power_supply);
 	if (ret && ret != -ENOENT) {
 		printf("%s: Cannot get power supply: %d\n", __func__, ret);
+		return ret;
+	}
+
+	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+					   "backlight-supply",
+					   &priv->backlight_supply);
+	if (ret && ret != -ENOENT) {
+		printf("%s: Cannot get backlight supply: %d\n", __func__, ret);
 		return ret;
 	}
 

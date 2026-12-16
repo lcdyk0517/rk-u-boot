@@ -13,6 +13,27 @@ config SYS_MALLOC_F_LEN
 config SPL_SERIAL_SUPPORT
 	default y
 
+config ROCKCHIP_PX30_KERNEL_DTB_FIXUP
+	bool "Fix up the kernel DTB for the BSP kernels of Rockchip"
+	depends on USING_KERNEL_DTB
+	default y
+	help
+	  PX30: keep vdd_logic, vcc_3v0, vcc_1v0, vccio_sd and vcc_sd on in
+	  suspend, and add the suspend configuration of Rockchip's kernel.
+	  PX30S: point the OPP tables at the PX30S ones, replace the drive
+	  strength by "drive-strength-s", switch the clocks of the CPU and the
+	  GPU over to SCMI and set the fixed 1.0 V rails to 0.9 V.
+
+	  The BSP 4.4 kernel of the RK3326 handhelds has no SCMI clock driver:
+	  after the PX30S part neither its cpufreq nor its GPU find their
+	  clock any more. Their DTBs describe the SoC as it is already, so
+	  this is off for them.
+
+	  "uboot.fixup=scmi" in the append line of extlinux.conf switches the
+	  clocks of the CPU and the GPU to SCMI for that boot alone, and only
+	  for a DTB that has the SCMI clock protocol (the 5.10 kernel has the
+	  driver, the 4.4 kernel has none).
+
 source "board/rockchip/evb_px30/Kconfig"
 
 endif

@@ -183,8 +183,13 @@ int rockchip_connector_get_timing(struct display_state *state)
 static int rockchip_connector_path_pre_enable(struct rockchip_connector *conn,
 					      struct display_state *state)
 {
-	if (conn->funcs->prepare)
-		conn->funcs->prepare(conn, state);
+	int ret;
+
+	if (conn->funcs->prepare) {
+		ret = conn->funcs->prepare(conn, state);
+		if (ret)
+			return ret;
+	}
 
 	if (conn->bridge)
 		rockchip_bridge_pre_enable(conn->bridge);
@@ -198,12 +203,17 @@ static int rockchip_connector_path_pre_enable(struct rockchip_connector *conn,
 int rockchip_connector_pre_enable(struct display_state *state)
 {
 	struct rockchip_connector *conn;
+	int ret;
 
 	conn = state->conn_state.connector;
-	rockchip_connector_path_pre_enable(conn, state);
+	ret = rockchip_connector_path_pre_enable(conn, state);
+	if (ret)
+		return ret;
 	if (state->conn_state.secondary) {
 		conn = state->conn_state.secondary;
-		rockchip_connector_path_pre_enable(conn, state);
+		ret = rockchip_connector_path_pre_enable(conn, state);
+		if (ret)
+			return ret;
 	}
 
 	return 0;

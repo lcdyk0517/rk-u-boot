@@ -198,6 +198,7 @@ int fat_register_device(struct blk_desc *dev_desc, int part_no);
 
 int file_fat_write(const char *filename, void *buf, loff_t offset, loff_t len,
 		   loff_t *actwrite);
+int fat_overwrite_file(const char *filename, const void *buf, loff_t len);
 int fat_read_file(const char *filename, void *buf, loff_t offset, loff_t len,
 		  loff_t *actread);
 int fat_opendir(const char *filename, struct fs_dir_stream **dirsp);

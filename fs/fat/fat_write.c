@@ -842,8 +842,18 @@ static dir_entry *find_directory_entry(fsdata *mydata, int startsect,
 
 			get_name(dentptr, s_name);
 
-			if (strcmp(filename, s_name)
-			    && strcmp(filename, l_name)) {
+			/*
+			 * The 8.3 name is matched without its case: the
+			 * flags that say which part of the name is lower
+			 * case do not always reflect the bytes (an entry
+			 * that this code created itself carries none at
+			 * all), and the systems look the file up without
+			 * case as well. Without it, a file created by
+			 * Linux as "uboot.log" is never found here and a
+			 * second entry is made on every write.
+			 */
+			if (strcasecmp(filename, s_name)
+			    && strcasecmp(filename, l_name)) {
 				debug("Mismatch: |%s|%s|\n",
 					s_name, l_name);
 				dentptr++;

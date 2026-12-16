@@ -995,9 +995,42 @@ if ROCKCHIP_EARLY_DISTRO_DTB
 config ROCKCHIP_EARLY_DISTRO_DTB_PATH
 	string "/rk-kernel.dtb"
 	help
-	  "DTB file path in the bootable partition image"
+	  "DTB file path in the bootable partition image. Leave it empty to use
+	  the kernel DTB selected by "FDT" in extlinux.conf, so that a single
+	  DTB serves both U-Boot and the kernel.
+
 endif
 
+config ROCKCHIP_DISTRO_LOGO
+	bool "Read logo and charge images from the distro boot partition"
+	depends on ROCKCHIP_EARLY_DISTRO_DTB
+	default n
+	help
+	  Some devices keep logo.bmp, logo_kernel.bmp and the charge animation
+	  frames (battery_*.bmp) as plain files in the first bootable partition
+	  instead of packing them into resource.img. Read them from there
+	  when the resource image has no such entry.
+
+config ROCKCHIP_DISTRO_LOGO_HANDOVER
+	bool "Hand the running display over to the kernel"
+	depends on ROCKCHIP_DISTRO_LOGO
+	default n
+	help
+	  Write the display state of U-Boot into the device tree (logo,offset,
+	  video,...), so that the kernel keeps the panel and the backlight as
+	  they are and only replaces the frame by logo_kernel.bmp. Its
+	  framebuffer console starts with a copy of that frame
+	  (rockchip_drm_fb_copy_logo() of the kernel); on a kernel without
+	  that the logo lasts only until the console takes the screen over.
+
+	  Only a display that U-Boot lit completely is handed over (its
+	  panel, its rails and its backlight switched on without an error);
+	  the kernel brings any other up itself. "uboot.fixup=nohandover" in
+	  the append line of extlinux.conf forbids the handover for a console:
+	  the kernel brings the panel up itself and logo_kernel.bmp is not
+	  shown. A device where the handed-over screen stays dark until a
+	  complete mode set (sleep and wake) is to be reported with the lines
+	  "logo:" of its kernel log and the uboot.log of its boot partition.
 config ROCKCHIP_HWID_DTB
 	bool "Enable support for selecting DTB by hardware id"
 	depends on ROCKCHIP_RESOURCE_IMAGE

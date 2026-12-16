@@ -1092,6 +1092,77 @@ out_free_itr:
 	return ret;
 }
 
+/*
+ * Overwrite a file where it is: only its data clusters are written, the
+ * FAT and the directories are left as the system that made the file left
+ * them. The file has to exist with exactly "len" bytes; it is never made
+ * or grown. Returns 0, -ENOENT when there is no such file with this size,
+ * -EIO when a cluster could not be written.
+ *
+ * This is for a file that U-Boot and the system share (the log of the
+ * port): the FAT code that writes files (fat_write.c) looked the file up
+ * and wrote its data all right on the host, but on the device it wrote
+ * the data to new clusters and its new directory entry never reached the
+ * card, so the system only found the data again as FSCK0000.*.
+ */
+int fat_overwrite_file(const char *filename, const void *buf, loff_t len)
+{
+	fsdata fsdata, *mydata = &fsdata;  /* for the START/CHECK_CLUST macros */
+	fat_itr *itr;
+	lbaint_t blkcnt;
+	__u32 clust;
+	loff_t size;
+	int ret;
+
+	itr = malloc_cache_aligned(sizeof(fat_itr));
+	if (!itr)
+		return -ENOMEM;
+	ret = fat_itr_root(itr, mydata);
+	if (ret)
+		goto out;
+
+	ret = fat_itr_resolve(itr, filename, TYPE_FILE);
+	if (ret)
+		goto out_free;
+
+	size = FAT2CPU32(itr->dent->size);
+	if (size != len) {
+		ret = -ENOENT;
+		goto out_free;
+	}
+
+	clust = START(itr->dent);
+	while (len) {
+		loff_t bytes = (loff_t)mydata->clust_size * mydata->sect_size;
+
+		if (bytes > len)
+			bytes = len;
+		if (CHECK_CLUST(clust, mydata->fatsize)) {
+			ret = -EIO;
+			goto out_free;
+		}
+
+		blkcnt = bytes / mydata->sect_size;
+		if (blk_dwrite(cur_dev, cur_part_info.start +
+			       clust_to_sect(mydata, clust), blkcnt, buf) !=
+		    blkcnt) {
+			ret = -EIO;
+			goto out_free;
+		}
+
+		buf += bytes;
+		len -= bytes;
+		if (len)
+			clust = get_fatent(mydata, clust);
+	}
+
+out_free:
+	free(fsdata.fatbuf);
+out:
+	free(itr);
+	return ret;
+}
+
 int file_fat_read_at(const char *filename, loff_t pos, void *buffer,
 		     loff_t maxsize, loff_t *actread)
 {

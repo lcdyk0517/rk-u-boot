@@ -12,6 +12,7 @@
 #include <asm/arch/rockchip_smccc.h>
 #include <asm/arch/sdram.h>
 #include <asm/arch/sdram_common.h>
+#include <boot_rkimg.h>
 
 #define DDR2_PARAMS_PHANDLE_NAME		"ddr2_params"
 #define DDR3_PARAMS_PHANDLE_NAME		"ddr3_params"
@@ -27,6 +28,26 @@
 #define PARAMS_IGNORE_THIS			(0)
 
 #define PMUGRF_OS_REG(n)			(0x200 + (n) * 4)
+
+/*
+ * Without a serial port the kernel command line is the only place to
+ * report what became of the training of the DDR (RK3326S): ATF version,
+ * DRAM type, the result of the training and the frequencies it covered
+ * (freq_0 is the one the DDR runs at afterwards), as
+ * "uboot.fsp=<atf>.<type>.<ret>.<f0>-<f1>-<f2>-<f3>".
+ */
+static char fsp_trace[64];
+
+void rockchip_dmc_fsp_add_bootargs(void)
+{
+	char argument[sizeof("uboot.fsp=") + sizeof(fsp_trace)];
+
+	if (!fsp_trace[0])
+		return;
+
+	snprintf(argument, sizeof(argument), "uboot.fsp=%s", fsp_trace);
+	env_update("bootargs", argument);
+}
 
 struct rk3326_ddr_de_skew_setting {
 	unsigned int ca_de_skew[30];
@@ -370,12 +391,18 @@ static int dmc_fsp_probe(struct udevice *dev)
 	u32 phy_de_skew_en;
 	u32 i = 0, count = 0, size = 0, count_exp = 0;
 	ulong atf_version_limit;
+	ulong fsp_page;
+	u32 *freqs;
+	u32 ret;
+	int atf;
 
 	atf_version_limit = dev_get_driver_data(dev);
-	if (get_atf_version() < atf_version_limit) {
+	atf = get_atf_version();
+	if (atf < atf_version_limit) {
 		printf("%s: trusted firmware need to update or is invalid!\n", __func__);
 		printf("%s: current ATF version 0x%x, required version 0x%lx\n",
-		       __func__, get_atf_version(), atf_version_limit);
+		       __func__, atf, atf_version_limit);
+		snprintf(fsp_trace, sizeof(fsp_trace), "%x.0.old", atf);
 		return 0;
 	}
 
@@ -447,8 +474,11 @@ static int dmc_fsp_probe(struct udevice *dev)
 	res = sip_smc_request_share_mem(DIV_ROUND_UP(size, 4096) + 1, SHARE_PAGE_TYPE_DDRFSP);
 	if (res.a0 != 0) {
 		printf("%s:no share memory for init\n", __func__);
+		snprintf(fsp_trace, sizeof(fsp_trace), "%x.%x.nomem", atf, dram_type);
 		return -ENOMEM;
 	}
+	fsp_page = res.a1;
+	freqs = (u32 *)(fsp_page + DTS_PAR_OFFSET / 4) + 3;
 
 	/* fill share memory and pass to the atf */
 	p = (int *)(res.a1);
@@ -501,8 +531,12 @@ static int dmc_fsp_probe(struct udevice *dev)
 		}
 	}
 
-	flush_cache((unsigned long)(res.a1), (DIV_ROUND_UP(size, 4096) + 1) * 0x1000);
+	flush_cache(fsp_page, (DIV_ROUND_UP(size, 4096) + 1) * 0x1000);
 	res = sip_smc_dram(SHARE_PAGE_TYPE_DDRFSP, 0, ROCKCHIP_SIP_CONFIG_DRAM_FSP_INIT);
+	ret = res.a0;
+	snprintf(fsp_trace, sizeof(fsp_trace), "%x.%x.%x.%u-%u-%u-%u",
+		 atf, dram_type, ret,
+		 freqs[0], freqs[1], freqs[2], freqs[3]);
 	if (res.a0) {
 		printf("%s: rockchip_sip_config_dram_fsp_init error:%lx\n", __func__, res.a0);
 		return -ENOMEM;

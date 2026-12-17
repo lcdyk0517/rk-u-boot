@@ -42,7 +42,7 @@ static inline u32 efi_crc32(const void *buf, u32 len)
  */
 
 static int pmbr_part_valid(struct partition *part);
-static int is_pmbr_valid(legacy_mbr * mbr);
+static int is_pmbr_valid(legacy_mbr *mbr, int if_type);
 static int is_gpt_valid(struct blk_desc *dev_desc, u64 lba,
 				gpt_header *pgpt_head, gpt_entry **pgpt_pte);
 static gpt_entry *alloc_read_gpt_entries(struct blk_desc *dev_desc,
@@ -529,7 +529,7 @@ static int part_test_efi(struct blk_desc *dev_desc)
 
 	/* Read legacy MBR from block 0 and validate it */
 	if ((blk_dread(dev_desc, 0, 1, (ulong *)legacymbr) != 1)
-		|| (is_pmbr_valid(legacymbr) != 1)) {
+		|| (is_pmbr_valid(legacymbr, dev_desc->if_type) != 1)) {
 		return -1;
 	}
 #ifdef CONFIG_RKIMG_BOOTLOADER
@@ -1171,20 +1171,15 @@ static int pmbr_part_valid(struct partition *part)
  *  1) MSDOS signature is in the last two bytes of the MBR
  *  2) One partition of type 0xEE is found, checked by pmbr_part_valid()
  */
-static int is_pmbr_valid(legacy_mbr * mbr)
+static int is_pmbr_valid(legacy_mbr *mbr, int if_type)
 {
 	int i = 0;
 
 #ifdef CONFIG_ARCH_ROCKCHIP
-	/*
-	 * In sd-update card, we use RKPARM partition in bootloader to load
-	 * firmware, and use MS-DOS partition in recovery to update system.
-	 * Now, we want to use gpt in bootloader and abandon the RKPARM
-	 * partition. So in new sd-update card, we write the MS-DOS partition
-	 * table and gpt to sd card. Then we must return 1 directly when test
-	 * the mbr sector otherwise the gpt is unavailable.
-	 */
-	return 1;
+	/* Rockchip update cards may intentionally use both DOS and GPT. */
+	if (!IS_ENABLED(CONFIG_ROCKCHIP_MMC_REQUIRE_PMBR) ||
+	    if_type != IF_TYPE_MMC)
+		return 1;
 #endif
 
 	if (!mbr || le16_to_cpu(mbr->signature) != MSDOS_MBR_SIGNATURE)

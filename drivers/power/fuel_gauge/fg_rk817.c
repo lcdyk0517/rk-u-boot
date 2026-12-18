@@ -1332,7 +1332,9 @@ static bool rk817_bat_power_is_online(struct rk817_battery_device *battery)
 	if (status >= 0 && (status & PLUG_IN_STS))
 		return true;
 
-	return !battery->ignore_dc && rk817_dc_det_level(battery) == 1;
+	/* RK809 boards inherit the RK817 charger node and its DC GPIO. */
+	return battery->variant == RK817_ID && !battery->ignore_dc &&
+	       rk817_dc_det_level(battery) == 1;
 }
 
 /*
@@ -1494,6 +1496,13 @@ static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 
 	wait = mode == BOOT_MODE_UNDEFINE || mode == BOOT_MODE_CHARGING;
 #endif
+
+	/*
+	 * On RK809, POWER_EN3 bits 1 and 2 control BUCK5 (vcc3v3_sys)
+	 * and SW1, not BOOST and OTG. Only sample the plug-in status.
+	 */
+	if (battery->variant == RK809_ID)
+		return rk817_bat_power_is_online(battery);
 
 	if (battery->power_checked) {
 		online = rk817_bat_power_is_online(battery);

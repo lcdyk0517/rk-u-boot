@@ -224,6 +224,10 @@ static const struct pmic_child_info pmic_children_info[] = {
 	{ .prefix = "PLDO", .driver = "rk8xx_pldo"},
 	{ .prefix = "LDO", .driver = "rk8xx_ldo"},
 	{ .prefix = "SWITCH", .driver = "rk8xx_switch"},
+	{ },
+};
+
+static const struct pmic_child_info boost_info[] = {
 	{ .prefix = "BOOST", .driver = "rk8xx_boost"},
 
 	{ },
@@ -557,6 +561,10 @@ static int rk8xx_bind(struct udevice *dev)
 	children = pmic_bind_children(dev, regulators_node, pmic_children_info);
 	if (!children)
 		debug("%s: %s - no child found\n", __func__, dev->name);
+
+	/* RK809 DTs may inherit BOOST from an RK817 board. It has BUCK5 instead. */
+	if (!device_is_compatible(dev, "rockchip,rk809"))
+		pmic_bind_children(dev, regulators_node, boost_info);
 
 	children = pmic_bind_children(dev, dev->node, power_key_info);
 	if (!children)

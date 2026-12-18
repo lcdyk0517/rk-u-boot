@@ -1452,7 +1452,8 @@ static void rk817_chg_log_mark(struct rk817_battery_device *battery,
  * as it was, which is what the first version of this did: uboot.log showed
  * POWER_EN3 0x07 after every step.
  */
-static int rk817_charger_init(struct rk817_battery_device *battery)
+static int rk817_charger_init(struct rk817_battery_device *battery,
+			      bool *dc_powered)
 {
 	struct udevice *pmic = battery->dev->parent;
 	int clear = RK817_OTG_EN, mask = RK817_OTG_EN_MASK;
@@ -1467,8 +1468,33 @@ static int rk817_charger_init(struct rk817_battery_device *battery)
 	if (value < 0)
 		return value;
 
+	*dc_powered = (clear & RK817_BOOST_EN) &&
+		      (value & (RK817_BOOST_EN | RK817_OTG_EN));
+
 	return pmic_reg_write(pmic, RK817_POWER_EN3,
 			      (value & ~clear) | mask);
+}
+
+/*
+ * The board can drive its own DC detect line until OTG/boost is off.
+ * Discard the initial GPIO indication only on three confirmed offline
+ * samples. Keep the original decision on read errors or unstable inputs.
+ */
+static bool rk817_dc_recheck(struct rk817_battery_device *battery)
+{
+	int status, i;
+
+	mdelay(200);
+	for (i = 0; i < 3; i++) {
+		if (i)
+			mdelay(25);
+		status = rk817_bat_read(battery, PMIC_SYS_STS);
+		if (status < 0 || (status & PLUG_IN_STS) ||
+		    rk817_dc_det_level(battery) != 0)
+			return true;
+	}
+
+	return false;
 }
 
 /*
@@ -1482,13 +1508,14 @@ static int rk817_charger_init(struct rk817_battery_device *battery)
  * The wait for the plug-in bit of the PMIC is only for the boots the
  * charger switched on (ON_SOURCE bit 6: there the bit is the only signal
  * on the boards without a DC detection, and it comes late). A boot by the
- * power key does not wait, and a reboot (boot mode NORMAL) neither: its DC
- * detection says at once whether a charger is on.
+ * power key only needs a settling delay if DC was asserted while the
+ * board was driving the line and there was no PMIC plug-in indication.
  */
 static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 {
 	struct rk817_battery_device *battery = dev_get_priv(dev);
-	bool online, wait = true;
+	bool online, wait = true, dc_powered = false;
+	int status;
 	ulong start;
 	int ret;
 #ifdef CONFIG_RKIMG_BOOTLOADER
@@ -1555,7 +1582,8 @@ static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 	charge_display_trace("on-src", rk817_bat_read(battery, RK817_ON_SOURCE));
 	charge_display_trace("off-src", rk817_bat_read(battery,
 							RK817_OFF_SOURCE));
-	charge_display_trace("sys-sts", rk817_bat_read(battery, PMIC_SYS_STS));
+	status = rk817_bat_read(battery, PMIC_SYS_STS);
+	charge_display_trace("sys-sts", status);
 	charge_display_trace("dc", rk817_dc_det_level(battery));
 	charge_display_trace("usb-mv", rk817_bat_get_USB_voltage(battery));
 	/*
@@ -1577,10 +1605,18 @@ static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 	charge_display_trace("detect-ms", get_timer(start));
 
 	/* the PMIC as the kernel sets it for a charger, then a moment to look */
-	ret = rk817_charger_init(battery);
+	ret = rk817_charger_init(battery, &dc_powered);
 	charge_display_trace("chg-init", ret);
 	battery->init_time = get_timer(0);
 	rk817_chg_log_mark(battery, "i0");
+
+	if (!ret && online && dc_powered && !battery->plug_in_wake &&
+	    status >= 0 && !(status & PLUG_IN_STS)) {
+		online = rk817_dc_recheck(battery);
+		charge_display_trace("dc-ms", get_timer(battery->init_time));
+		charge_display_trace("dc-ok", online);
+		rk817_chg_log_mark(battery, "recheck");
+	}
 
 	return online;
 }
